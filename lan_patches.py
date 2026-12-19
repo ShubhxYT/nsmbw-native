@@ -1367,6 +1367,7 @@ def patch_lan_stability(repo: pathlib.Path, report: list[str]) -> None:
     patch_lobby_state_phase(repo, report)
     patch_lobby_diagnostics(repo, report)
     patch_adaptive_plan_and_headers(repo, report)
+    patch_tailscale_posix(repo, report)
 
 
 def patch_lobby_cancel(repo: pathlib.Path, report: list[str]) -> None:
@@ -1771,3 +1772,93 @@ def patch_adaptive_plan_and_headers(repo: pathlib.Path, report: list[str]) -> No
         )
         _write(lobby, text)
         report.append("LAN lobby: adaptive flag travels with the start plan to clients")
+
+
+def patch_tailscale_posix(repo: pathlib.Path, report: list[str]) -> None:
+    """Ask `tailscale status` for peers on macOS/Linux too, not just Windows."""
+    lobby = repo / "runtime/src/netplay/netplay_lobby.cpp"
+    text = _read(lobby)
+    if "std::string TailscaleStatusJson()" in text:
+        return
+    if "#include <cstdio>\n" not in text:
+        text = _replace_once(
+            text,
+            "#include <cmath>\n#include <cstdlib>",
+            "#include <cmath>\n#include <cstdio>\n#include <cstdlib>",
+            "lobby cstdio include",
+        )
+    old = """#else
+std::vector<std::string> TailscalePeers() {
+    return {};
+}
+#endif"""
+    new = """#elif defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
+// Desktop POSIX: ask the installed Tailscale CLI, including the macOS app bundle path that a
+// Finder-launched game does not have on PATH.
+std::string TailscaleStatusJson() {
+    static const char* const kCandidates[] = {
+        "tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/usr/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    };
+    for (const char* program : kCandidates) {
+        const std::string command = std::string("\\"") + program + "\\" status --json 2>/dev/null";
+        FILE* pipe = popen(command.c_str(), "r");
+        if (pipe == nullptr) {
+            continue;
+        }
+        std::string json;
+        char buffer[4096];
+        size_t got = 0;
+        while ((got = fread(buffer, 1, sizeof(buffer), pipe)) > 0) {
+            json.append(buffer, got);
+        }
+        const int status = pclose(pipe);
+        if (status == 0 && json.find("\\"Self\\"") != std::string::npos) {
+            return json;
+        }
+    }
+    return {};
+}
+
+std::vector<std::string> TailscalePeers() {
+    const std::string json = TailscaleStatusJson();
+    std::vector<std::string> peers;
+    const size_t self = json.find("\\"Self\\"");
+    const size_t selfEnd = self == std::string::npos ? std::string::npos
+                                                    : json.find('}', json.find("\\"TailscaleIPs\\"", self));
+    for (size_t pos = json.find("\\"TailscaleIPs\\""); pos != std::string::npos;
+         pos = json.find("\\"TailscaleIPs\\"", pos + 1)) {
+        if (self != std::string::npos && pos > self && pos < selfEnd) {
+            continue;
+        }
+        const size_t open = json.find('[', pos);
+        const size_t close = json.find(']', open);
+        if (open == std::string::npos || close == std::string::npos) {
+            break;
+        }
+        const std::string list = json.substr(open + 1, close - open - 1);
+        for (size_t q = list.find('"'); q != std::string::npos; q = list.find('"', q + 1)) {
+            const size_t end = list.find('"', q + 1);
+            if (end == std::string::npos) {
+                break;
+            }
+            const std::string ip = list.substr(q + 1, end - q - 1);
+            Netplay::Address address;
+            if (Netplay::ParseAddress(ip, Netplay::kDefaultPort, address)) {
+                peers.push_back(ip);
+            }
+            q = end;
+        }
+    }
+    return peers;
+}
+#else
+std::vector<std::string> TailscalePeers() {
+    return {};
+}
+#endif"""
+    text = _replace_once(text, old, new, "POSIX Tailscale peer enumeration")
+    _write(lobby, text)
+    report.append("LAN discovery: macOS/Linux enumerate Tailscale peers via tailscale status")
