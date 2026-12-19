@@ -1373,6 +1373,7 @@ def patch_lan_stability(repo: pathlib.Path, report: list[str]) -> None:
     patch_ui_clipboard_include(repo, report)
     patch_mdns(repo, report)
     patch_posix_ios_guard(repo, report)
+    patch_ios_manual_relaunch(repo, report)
 
 
 def patch_lobby_cancel(repo: pathlib.Path, report: list[str]) -> None:
@@ -2639,3 +2640,174 @@ def patch_posix_ios_guard(repo: pathlib.Path, report: list[str]) -> None:
     if changed:
         _write(lobby, text)
         report.append("LAN discovery: iOS excluded from POSIX Tailscale subprocess helper")
+
+
+def patch_ios_manual_relaunch(repo: pathlib.Path, report: list[str]) -> None:
+    """iOS cannot execv itself: keep session files ready, show close/reopen message, and allow slow relaunch."""
+    start_h = repo / "runtime/include/netplay_start.h"
+    text = _read(start_h)
+    if "ManualRelaunchRequired" not in text:
+        text = _replace_once(
+            text,
+            """// Writes the session NAND and the pending-session file, then restarts the game. Returns only on
+// failure.
+bool Restart(const NetplayLobby::Plan& plan);""",
+            """// Writes the session NAND and the pending-session file, then restarts the game. Returns only on
+// failure.
+bool Restart(const NetplayLobby::Plan& plan);
+
+// True on iOS where execv is not allowed: Restart leaves the session files ready and the player
+// closes/reopens the app to enter the session.
+bool ManualRelaunchRequired();""",
+            "iOS manual relaunch declaration",
+        )
+        _write(start_h, text)
+
+    start = repo / "runtime/src/netplay/netplay_start.cpp"
+    text = _read(start)
+    if "ManualRelaunchRequired()" not in text:
+        if "#include <TargetConditionals.h>" not in text:
+            text = _replace_once(
+                text,
+                """#elif defined(__APPLE__)
+#include <fcntl.h>
+#include <mach-o/dyld.h>""",
+                """#elif defined(__APPLE__)
+#include <fcntl.h>
+#include <TargetConditionals.h>
+#include <mach-o/dyld.h>""",
+                "TargetConditionals include in netplay_start",
+            )
+        text = _replace_once(
+            text,
+            """bool RestartProcess() {""",
+            """bool ManualRelaunchRequired() {
+#if defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool RestartProcess() {""",
+            "ManualRelaunchRequired definition",
+        )
+        text = _replace_once(
+            text,
+            """    WindowPlacementPersistence::Flush(true);
+    if (!RestartProcess()) {
+        RT_LOGF(RT_TAG_RUNTIME, "netplay: restarting into the session failed\\n");""",
+            """    WindowPlacementPersistence::Flush(true);
+    if (ManualRelaunchRequired()) {
+        RT_LOGF(RT_TAG_RUNTIME,
+                "netplay: session %llu files are ready; iOS must close and reopen the app to enter it\\n",
+                static_cast<unsigned long long>(plan.sessionId));
+        return true;
+    }
+    if (!RestartProcess()) {
+        RT_LOGF(RT_TAG_RUNTIME, "netplay: restarting into the session failed\\n");""",
+            "iOS manual relaunch after session file write",
+        )
+        text = _replace_once(
+            text,
+            """    if (created <= 0 || now - created > 120 || now < created - 5) {""",
+            """    const long long sessionFreshness = ManualRelaunchRequired() ? 600 : 120;
+    if (created <= 0 || now - created > sessionFreshness || now < created - 5) {""",
+            "iOS longer pending session freshness",
+        )
+        text = _replace_once(
+            text,
+            """void EndSession() {
+    PrepareToLeave();
+    WindowPlacementPersistence::Flush(true);
+    if (!RestartProcess()) {
+        RT_LOGF(RT_TAG_RUNTIME, "netplay: restarting after the session failed\\n");
+    }
+}""",
+            """void EndSession() {
+    PrepareToLeave();
+    WindowPlacementPersistence::Flush(true);
+    if (ManualRelaunchRequired()) {
+        RT_LOGF(RT_TAG_RUNTIME, "netplay: iOS session ended; exiting so the next launch can reopen the lobby\\n");
+        std::_Exit(0);
+    }
+    if (!RestartProcess()) {
+        RT_LOGF(RT_TAG_RUNTIME, "netplay: restarting after the session failed\\n");
+    }
+}""",
+            "iOS EndSession exit cleanly",
+        )
+        _write(start, text)
+
+    ui = repo / "runtime/src/netplay/netplay_ui.cpp"
+    text = _read(ui)
+    if "manualRelaunch" not in text:
+        text = _replace_once(
+            text,
+            """    int countHintFrames = 0;
+    bool restarting = false;""",
+            """    int countHintFrames = 0;
+    bool restarting = false;
+    bool manualRelaunch = false;  // iOS: message screen whose OK exits so the app can be reopened""",
+            "manualRelaunch UI field",
+        )
+        text = _replace_once(
+            text,
+            """            if (!NetplayStart::Restart(plan)) {
+                g_ui.restarting = false;
+                ShowMessage("Couldn't start the session on this device.", Screen::Lan);
+            }""",
+            """            if (NetplayStart::Restart(plan)) {
+                if (NetplayStart::ManualRelaunchRequired()) {
+                    g_ui.manualRelaunch = true;
+                    ShowMessage("Room started. Close and reopen this app to join.", Screen::Lan);
+                }
+            } else {
+                g_ui.restarting = false;
+                ShowMessage("Couldn't start the session on this device.", Screen::Lan);
+            }""",
+            "iOS manual relaunch message",
+        )
+        text = _replace_once(
+            text,
+            """    case Screen::Message:
+        if (confirm || back) {
+            NetplayLobby::Stop();
+            Show(g_ui.afterMessage);
+        }
+        break;""",
+            """    case Screen::Message:
+        if (confirm || back) {
+            NetplayLobby::Stop();
+            if (g_ui.manualRelaunch) {
+                g_ui.manualRelaunch = false;
+                RT_LOGF(RT_TAG_RUNTIME, "netplay ui: iOS manual relaunch; closing app\\n");
+                std::_Exit(0);
+            }
+            Show(g_ui.afterMessage);
+        }
+        break;""",
+            "manual relaunch message exit",
+        )
+        _write(ui, text)
+
+    session = repo / "runtime/src/netplay/netplay_session.cpp"
+    text = _read(session)
+    if "const auto silenceLimit" not in text:
+        text = _replace_once(
+            text,
+            """        const int path = s.IsHost() ? missing : 0;
+        if (s.lostSlot < 0 && waitedFor > std::chrono::seconds(12) &&
+            Clock::now() - s.remotes[path].lastHeard > std::chrono::seconds(12)) {""",
+            """        const int path = s.IsHost() ? missing : 0;
+        // A device never heard from yet may still be starting or manually reopening the app (iOS
+        // manual relaunch); allow a longer initial join window than mid-session silence.
+        const auto silenceLimit =
+            s.remotes[path].heard ? std::chrono::seconds(12) : std::chrono::seconds(60);
+        if (s.lostSlot < 0 && waitedFor > silenceLimit &&
+            Clock::now() - s.remotes[path].lastHeard > silenceLimit) {""",
+            "iOS initial join grace",
+        )
+        _write(session, text)
+
+    report.append("LAN iOS: manual relaunch session files/message and longer initial join grace")

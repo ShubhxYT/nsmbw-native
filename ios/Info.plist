@@ -63,6 +63,12 @@
 	</dict>
 	<key>NSMotionUsageDescription</key>
 	<string>Reads the controller's motion for tilt and shake in the game.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>New Super Mario Bros. Wii uses the local network to find and play LAN multiplayer sessions with nearby devices.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_nsmbw._udp</string>
+	</array>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>GCSupportedGameControllers</key>

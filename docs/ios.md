@@ -146,6 +146,21 @@ Under LiveContainer those live inside its own container:
 reinstalled, and it deletes the old one; anything kept only inside it goes with it. A folder of your
 own outside `Data/` is safe.
 
+## LAN play on iOS (manual relaunch)
+
+iOS forbids an app from `execv`-restarting itself, so starting a LAN room uses a **manual relaunch**
+handoff: when the host starts the room, every device writes its session NAND/session file and shows
+**“Room started. Close and reopen this app to join.”** Tap OK to exit, reopen the app, and it boots
+straight into the network session (the pending session is kept for 10 minutes). All players should
+reopen around the same time; the session allows 60 seconds for a device that has not connected yet.
+
+The app declares `NSLocalNetworkUsageDescription` and `NSBonjourServices` (`_nsmbw._udp`), so iOS asks
+for local-network access on first use. Keep the app in the foreground during a session. If raw room
+discovery is blocked on your network/iOS multicast policy, use **Direct Connection** with the host’s
+`IP:Port` (shown at the top of the host’s room) for both LAN and Tailscale addresses. When a session
+ends, the app exits and the next launch returns to the LAN lobby (host reopens the room, joiner
+returns to the room list).
+
 ## Known gaps
 
 ### Controller gyro does not reach the app
