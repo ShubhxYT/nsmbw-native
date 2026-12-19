@@ -1869,7 +1869,7 @@ def patch_lobby_test_players(repo: pathlib.Path, report: list[str]) -> None:
     """Let the headless lobby test driver open 3- and 4-player rooms: NSMBW_LOBBY_TEST=host:3/4."""
     ui = repo / "runtime/src/netplay/netplay_ui.cpp"
     text = _read(ui)
-    if "NSMBW_LOBBY_TEST=host:3" in text:
+    if "static const bool hostMode" in text:
         return
     text = _replace_once(
         text,
