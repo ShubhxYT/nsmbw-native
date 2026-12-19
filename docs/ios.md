@@ -18,7 +18,6 @@ Two known gaps, both listed at the end.
 - Your own disc, extracted exactly as for the Mac app (`sys/` + `files/`).
 
 ## Build
-## One command
 
 ```bash
 ./make-nsmbw-ios.sh --disc "/path/to/New Super Mario Bros. Wii (USA) (Rev 1).rvz" --version 1

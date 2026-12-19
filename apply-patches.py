@@ -10,13 +10,26 @@ upstream sources, not a preference:
                     answer, the translated body spins on a DI interrupt that never comes.
   2. macOS netplay  upstream has Windows/Android/Linux restart branches only, so every LAN session
                     on a Mac dies at "restarting into session" (_Exit(0) fallthrough).
-  3. Button labels  PlayStation / Xbox / Nintendo naming, picked in F10 > Controls, persisted as
+  3. Guest RAM temp macOS hard-codes /tmp for the unlinked guest-memory backing file; prefer the
+                    session's own TMPDIR instead.
+  4. Tutorial art   replace the Wii Remote shake and tilt tutorial bubbles with keyed controller
+                    frames from macos/controller-shake/ and macos/controller-tilt/.
+  5. Title logo     replace the in-game title-screen logo with macos/title-logo.png.
+  6. Boot screens   auto-advance the two boot information screens to the title.
+  7. Keyboard       give the built-in keyboard its own player slot and player-1-only prompts, with
+                    A/D move, Space/W jump, S down, arrows tilt, LShift run, LAlt shake.
+  8. Button labels  PlayStation / Xbox / Nintendo naming, picked in F10 > Controls, persisted as
                     [controller] button_layout.
+  9. LAN beta label  rooms can fail to start, so the player is told before joining one.
+ 10. Input buffer   size the lockstep buffer from the measured ping, jitter and player count.
+ 11. Ping readout   show the session's round trip and input delay on screen.
 """
 import hashlib
 import pathlib
 import re
+import struct
 import sys
+import zlib
 
 
 def read(path: pathlib.Path) -> str:
@@ -140,6 +153,61 @@ def patch_macos_netplay(repo: pathlib.Path, report: list[str]) -> None:
         sys.exit("cannot apply the netplay fix: restart block not found")
     write(start, text.replace(anchor, apple, 1))
     report.append("macOS netplay restart added")
+
+
+def patch_macos_guest_temp(repo: pathlib.Path, report: list[str]) -> None:
+    """Keep the unlinked guest-RAM backing file in the session's temporary directory.
+
+    The Mach VM path maps two views of one unlinked temporary file. It hard-coded /tmp, while macOS
+    gives every session its own temporary directory in TMPDIR (the iOS path already prefers it).
+    Fall back to /tmp only when TMPDIR is unset.
+    """
+    path = repo / "runtime/src/guest_flat_memory_macos.cpp"
+    if not path.exists():
+        report.append("macOS guest-RAM temp patch skipped (file absent)")
+        return
+    text = read(path)
+    if "tempDirectory" in text:
+        report.append("macOS guest-RAM backing file uses TMPDIR")
+        return
+    old_includes = """#include <algorithm>
+#include <cstdio>
+#include <mutex>
+#include <stdexcept>
+#include <vector>"""
+    new_includes = """#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <vector>"""
+    if old_includes not in text:
+        sys.exit("cannot apply macOS guest-RAM temp patch: include block not found")
+    text = text.replace(old_includes, new_includes, 1)
+    old_function = """int BackingFile(size_t size) {
+    char name[] = "/tmp/wiicompiled-guest-XXXXXX";
+    const int fd = mkstemp(name);
+    if (fd >= 0) { unlink(name); if (ftruncate(fd, static_cast<off_t>(size)) != 0) { close(fd); return -1; } }
+    return fd;
+}"""
+    new_function = """int BackingFile(size_t size) {
+    // Guest RAM is an unlinked file mapped twice. Prefer the session's own temporary directory
+    // (macOS sets TMPDIR for apps launched from Finder and Terminal) over the shared /tmp.
+    const char* tempDirectory = std::getenv("TMPDIR");
+    std::string pattern =
+        std::string(tempDirectory != nullptr && *tempDirectory != '\\0' ? tempDirectory : "/tmp") +
+        "/wiicompiled-guest-XXXXXX";
+    std::vector<char> name(pattern.begin(), pattern.end());
+    name.push_back('\\0');
+    const int fd = mkstemp(name.data());
+    if (fd >= 0) { unlink(name.data()); if (ftruncate(fd, static_cast<off_t>(size)) != 0) { close(fd); return -1; } }
+    return fd;
+}"""
+    if old_function not in text:
+        sys.exit("cannot apply macOS guest-RAM temp patch: BackingFile not found")
+    write(path, text.replace(old_function, new_function, 1))
+    report.append("macOS guest-RAM backing file uses TMPDIR")
 
 
 LABEL_BLOCK = """
@@ -339,6 +407,751 @@ def _replace_once(text: str, old: str, new: str, what: str) -> str:
     if text.count(old) != 1:
         sys.exit(f"netplay latency patch: expected one {what}, found {text.count(old)}")
     return text.replace(old, new, 1)
+
+
+def _decode_png_rgba(path: pathlib.Path) -> tuple[int, int, bytes]:
+    """Read one of this repository's own RGBA8 PNGs (no external image library at build time)."""
+    data = path.read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        sys.exit(f"{path} is not a PNG")
+    pos = 8
+    width = height = 0
+    bit_depth = color_type = interlace = -1
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(">IIBBBBB", chunk)
+        elif kind == b"IDAT":
+            idat.extend(chunk)
+        elif kind == b"IEND":
+            break
+    if bit_depth != 8 or color_type != 6 or interlace != 0:
+        sys.exit(f"{path}: expected an 8-bit non-interlaced RGBA PNG")
+    raw = zlib.decompress(bytes(idat))
+    stride = width * 4
+    out = bytearray(height * stride)
+    prev = bytearray(stride)
+    at = 0
+    for y in range(height):
+        filter_type = raw[at]
+        at += 1
+        row = bytearray(raw[at:at + stride])
+        at += stride
+        for x in range(stride):
+            a = row[x - 4] if x >= 4 else 0
+            b = prev[x]
+            c = prev[x - 4] if x >= 4 else 0
+            if filter_type == 1:
+                row[x] = (row[x] + a) & 0xFF
+            elif filter_type == 2:
+                row[x] = (row[x] + b) & 0xFF
+            elif filter_type == 3:
+                row[x] = (row[x] + ((a + b) // 2)) & 0xFF
+            elif filter_type == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = a if pa <= pb and pa <= pc else b if pb <= pc else c
+                row[x] = (row[x] + pred) & 0xFF
+            elif filter_type != 0:
+                sys.exit(f"{path}: unsupported PNG filter {filter_type}")
+        out[y * stride:(y + 1) * stride] = row
+        prev = row
+    return width, height, bytes(out)
+
+
+def patch_controller_shake(repo: pathlib.Path, report: list[str]) -> None:
+    """Replace the game's Wii Remote shake tutorial with keyed controller-shake frames.
+
+    The five frames (160x152 RGBA, green screen keyed out) are stored in macos/controller-shake/.
+    key_caps.cpp overrides the fukidashiInfo UpDown textures with them when controller prompts are
+    active: the remote layer shows our controller-shake frame and the hands-overlay layer is blank,
+    so the original Wii Remote picture does not show through. Aurora's texture-override table grows
+    from 8 to 32 slots to hold the extra sources.
+    """
+    root = pathlib.Path(__file__).resolve().parent
+    frames_dir = root / "macos/controller-shake"
+    poses = [("03", "kBottom"), ("04", "kLower"), ("05", "kMiddle"), ("06", "kUpper"), ("07", "kTop")]
+    lines = [
+        "// Generated by apply-patches.py from macos/controller-shake/*.png.",
+        "#pragma once",
+        "",
+        "#include <cstdint>",
+        "",
+        "namespace ControllerShake {",
+        "inline constexpr uint32_t kWidth = 160;",
+        "inline constexpr uint32_t kHeight = 152;",
+    ]
+    for pose, name in poses:
+        frame = frames_dir / f"{pose}.png"
+        if not frame.exists():
+            sys.exit(f"missing controller-shake frame: {frame}")
+        width, height, rgba = _decode_png_rgba(frame)
+        if width != 160 or height != 152:
+            sys.exit(f"{frame}: expected 160x152, got {width}x{height}")
+        lines.append(f"inline constexpr uint8_t {name}[{len(rgba)}] = {{")
+        for i in range(0, len(rgba), 24):
+            lines.append("    " + ",".join(f"0x{value:02X}" for value in rgba[i:i + 24]) + ",")
+        lines.append("};")
+    lines.extend(["}", ""])
+    header_text = "\n".join(lines)
+    header_path = repo / "runtime/src/controller_shake_frames.hpp"
+    changed_header = not header_path.exists() or header_path.read_text() != header_text
+    if changed_header:
+        header_path.write_text(header_text)
+        report.append("controller-shake frame header generated")
+
+    gx = repo / "aurora-main/lib/gx/gx.cpp"
+    text = read(gx)
+    if "kTextureOverrideSlots = 32;" not in text:
+        text = _replace_once(text, "constexpr u32 kTextureOverrideSlots = 8;",
+                             "constexpr u32 kTextureOverrideSlots = 32;", "texture override slot count")
+        text = _replace_once(text, "std::array<OverrideMatch, 8> s_overrideMatches{};",
+                             "std::array<OverrideMatch, kTextureOverrideSlots> s_overrideMatches{};",
+                             "texture override match cache")
+        write(gx, text)
+        report.append("Aurora texture override slots raised to 32 for the shake frames")
+
+    key_caps = repo / "runtime/src/key_caps.cpp"
+    text = read(key_caps)
+    if "controller_shake_frames.hpp" in text:
+        report.append("controller-shake tutorial art already patched")
+        return
+
+    text = _replace_once(text, '#include "key_caps.h"\n\n#include "keybinds.h"',
+                         '#include "key_caps.h"\n\n#include "controller_shake_frames.hpp"\n#include "keybinds.h"',
+                         "key_caps include")
+    text = _replace_once(text, """struct State {
+    bool loaded = false;
+    Assets assets;
+    std::vector<Sheet> sheets;
+    std::vector<Icon> icons;
+""", """// A fukidashi tutorial texture replaced with the controller-shake art (not a font cell).
+struct ShakeTexture {
+    std::vector<uint8_t> source;
+    uint32_t width = 0, height = 0, format = 0;
+    uint32_t slot = 0;
+    const uint8_t* rgba = nullptr;
+    uint32_t rgbaWidth = 0, rgbaHeight = 0;
+};
+
+struct State {
+    bool loaded = false;
+    Assets assets;
+    std::vector<Sheet> sheets;
+    std::vector<Icon> icons;
+    std::vector<ShakeTexture> shakeTextures;
+    bool shakeShown = false;
+""", "key_caps state")
+    text = _replace_once(text, """// aurora's override slots (AuroraSetTextureOverride): the font sheets first, then the icons.
+constexpr uint32_t kOverrideSlots = 8;""", """// aurora's override slots (AuroraSetTextureOverride): the font sheets, icons, then the shake frames.
+constexpr uint32_t kOverrideSlots = 32;""", "key_caps override slot count")
+    shake_loader = """// The tutorial speech bubble's shake animation (fukidashiInfo): the remote layer
+// (Im_remoconUpDown_03..07) sits under the hands overlay (Im_remoconUpDownHand_03..07). With
+// controller prompts the remote layer becomes our keyed controller-shake frames and the hands
+// overlay is blank, so the old Wii Remote shake picture cannot show through.
+void LoadShake() {
+    static constexpr std::array<const char*, 5> kRemote = {
+        "Im_remoconUpDown_03.tpl", "Im_remoconUpDown_04.tpl", "Im_remoconUpDown_05.tpl",
+        "Im_remoconUpDown_06.tpl", "Im_remoconUpDown_07.tpl",
+    };
+    static constexpr std::array<const char*, 5> kHands = {
+        "Im_remoconUpDownHand_03.tpl", "Im_remoconUpDownHand_04.tpl", "Im_remoconUpDownHand_05.tpl",
+        "Im_remoconUpDownHand_06.tpl", "Im_remoconUpDownHand_07.tpl",
+    };
+    static constexpr std::array<const uint8_t*, 5> kFrames = {
+        ControllerShake::kBottom, ControllerShake::kLower, ControllerShake::kMiddle,
+        ControllerShake::kUpper, ControllerShake::kTop,
+    };
+    static const std::array<uint8_t, static_cast<size_t>(ControllerShake::kWidth) * ControllerShake::kHeight * 4>
+        kBlank{};
+    std::vector<uint8_t> arc;
+    if (!GameLayout::ReadGameFile("/Layout/fukidashiInfo/fukidashiInfo.arc", arc)) {
+        return;
+    }
+    const auto add = [&](const char* name, const uint8_t* rgba) {
+        std::vector<uint8_t> tpl;
+        if (!GameLayout::ArchiveFile(arc, name, tpl)) {
+            return;
+        }
+        std::vector<uint8_t> source;
+        uint32_t width = 0, height = 0, format = 0;
+        if (!TplImage(tpl, source, width, height, format)) {
+            return;
+        }
+        ShakeTexture texture;
+        texture.source = std::move(source);
+        texture.width = width;
+        texture.height = height;
+        texture.format = format;
+        texture.rgba = rgba;
+        texture.rgbaWidth = ControllerShake::kWidth;
+        texture.rgbaHeight = ControllerShake::kHeight;
+        g_state.shakeTextures.push_back(std::move(texture));
+    };
+    for (size_t i = 0; i < kRemote.size(); ++i) {
+        add(kRemote[i], kFrames[i]);
+    }
+    for (const char* name : kHands) {
+        add(name, kBlank.data());
+    }
+    const size_t base = g_state.sheets.size() + g_state.icons.size();
+    for (size_t i = 0; i < g_state.shakeTextures.size(); ++i) {
+        if (base + i >= kOverrideSlots) {
+            g_state.shakeTextures.resize(i);
+            break;
+        }
+        g_state.shakeTextures[i].slot = static_cast<uint32_t>(base + i);
+    }
+}
+
+void LoadOnce() {"""
+    text = _replace_once(text, "void LoadOnce() {", shake_loader, "key_caps LoadShake insertion")
+    text = _replace_once(text, "    LoadIcons();\n}", "    LoadIcons();\n    LoadShake();\n}", "key_caps LoadShake call")
+    text = _replace_once(text, """    const PromptStyle::Style style = PromptStyle::Current();
+    const int scale = WantedScale();
+""", """    const PromptStyle::Style style = PromptStyle::Current();
+    const int scale = WantedScale();
+    const bool showShake = style == PromptStyle::Style::Controller;
+""", "key_caps showShake")
+    text = _replace_once(text, """    const bool changed = static_cast<uint32_t>(style) != s_style || PromptStyle::Generation() != s_generation ||
+                         scale != g_state.scale || bindings != s_bindings;
+""", """    const bool changed = static_cast<uint32_t>(style) != s_style || PromptStyle::Generation() != s_generation ||
+                         scale != g_state.scale || bindings != s_bindings || showShake != g_state.shakeShown;
+""", "key_caps changed")
+    text = _replace_once(text, """    const std::string signature = any ? Signature(cells) : std::string();
+    if (signature == g_state.signature && scale == g_state.scale) {
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    g_state.signature = signature;
+    g_state.scale = scale;
+""", """    const std::string signature = any ? Signature(cells) : std::string();
+    if (signature == g_state.signature && scale == g_state.scale && showShake == g_state.shakeShown) {
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    g_state.signature = signature;
+    g_state.scale = scale;
+    g_state.shakeShown = showShake;
+""", "key_caps signature check")
+    text = _replace_once(text, """            g_state.uiHeight = painted.height;
+        }
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+""", """            g_state.uiHeight = painted.height;
+        }
+    }
+    for (const ShakeTexture& texture : g_state.shakeTextures) {
+        if (!showShake) {
+            AuroraSetTextureOverride(texture.slot, nullptr, 0, 0, 0, 0, nullptr, 0, 0);
+            continue;
+        }
+        AuroraSetTextureOverride(texture.slot, texture.source.data(), static_cast<uint32_t>(texture.source.size()),
+                                 texture.width, texture.height, texture.format, texture.rgba, texture.rgbaWidth,
+                                 texture.rgbaHeight);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+""", "key_caps shake overrides")
+    write(key_caps, text)
+    report.append("controller-shake tutorial art replaces the Wii Remote shake pictures")
+
+
+def patch_controller_tilt(repo: pathlib.Path, report: list[str]) -> None:
+    """Replace the Wii Remote tilt tutorial frames with keyed controller-tilt frames."""
+    root = pathlib.Path(__file__).resolve().parent
+    frames_dir = root / "macos/controller-tilt"
+    poses = [("02", "k02"), ("03", "k03"), ("04", "k04"), ("05", "k05"), ("06", "k06"),
+             ("07", "k07"), ("08", "k08")]
+    lines = [
+        "// Generated by apply-patches.py from macos/controller-tilt/*.png.",
+        "#pragma once",
+        "",
+        "#include <cstdint>",
+        "",
+        "namespace ControllerTilt {",
+        "inline constexpr uint32_t kWidth = 160;",
+        "inline constexpr uint32_t kHeight = 152;",
+    ]
+    for pose, name in poses:
+        frame = frames_dir / f"{pose}.png"
+        if not frame.exists():
+            sys.exit(f"missing controller-tilt frame: {frame}")
+        width, height, rgba = _decode_png_rgba(frame)
+        if width != 160 or height != 152:
+            sys.exit(f"{frame}: expected 160x152, got {width}x{height}")
+        lines.append(f"inline constexpr uint8_t {name}[{len(rgba)}] = {{")
+        for i in range(0, len(rgba), 24):
+            lines.append("    " + ",".join(f"0x{value:02X}" for value in rgba[i:i + 24]) + ",")
+        lines.append("};")
+    lines.extend(["}", ""])
+    header_text = "\n".join(lines)
+    header_path = repo / "runtime/src/controller_tilt_frames.hpp"
+    changed_header = not header_path.exists() or header_path.read_text() != header_text
+    if changed_header:
+        header_path.write_text(header_text)
+        report.append("controller-tilt frame header generated")
+
+    key_caps = repo / "runtime/src/key_caps.cpp"
+    text = read(key_caps)
+    if "controller_tilt_frames.hpp" in text:
+        report.append("controller-tilt tutorial art already patched")
+        return
+    text = _replace_once(text, '#include "controller_shake_frames.hpp"',
+                         '#include "controller_shake_frames.hpp"\n#include "controller_tilt_frames.hpp"',
+                         "key_caps tilt include")
+    text = _replace_once(text, """    std::vector<ShakeTexture> shakeTextures;
+    bool shakeShown = false;""", """    std::vector<ShakeTexture> shakeTextures;
+    std::vector<ShakeTexture> tiltTextures;
+    bool shakeShown = false;""", "key_caps tilt state")
+    tilt_loader = """// The tilt tutorial speech bubble (fukidashiInfo): Im_remoconKatamuki_02..08 (remote) under
+// Im_remoconKatamukiHand_02..08 (hands overlay). With controller prompts our controller-tilt frames
+// show and the hand overlay is blank.
+void LoadTilt() {
+    static constexpr std::array<const char*, 7> kRemote = {
+        "Im_remoconKatamuki_02.tpl", "Im_remoconKatamuki_03.tpl", "Im_remoconKatamuki_04.tpl",
+        "Im_remoconKatamuki_05.tpl", "Im_remoconKatamuki_06.tpl", "Im_remoconKatamuki_07.tpl",
+        "Im_remoconKatamuki_08.tpl",
+    };
+    static constexpr std::array<const char*, 7> kHands = {
+        "Im_remoconKatamukiHand_02.tpl", "Im_remoconKatamukiHand_03.tpl", "Im_remoconKatamukiHand_04.tpl",
+        "Im_remoconKatamukiHand_05.tpl", "Im_remoconKatamukiHand_06.tpl", "Im_remoconKatamukiHand_07.tpl",
+        "Im_remoconKatamukiHand_08.tpl",
+    };
+    static constexpr std::array<const uint8_t*, 7> kFrames = {
+        ControllerTilt::k02, ControllerTilt::k03, ControllerTilt::k04, ControllerTilt::k05,
+        ControllerTilt::k06, ControllerTilt::k07, ControllerTilt::k08,
+    };
+    static const std::array<uint8_t, static_cast<size_t>(ControllerTilt::kWidth) * ControllerTilt::kHeight * 4>
+        kBlank{};
+    std::vector<uint8_t> arc;
+    if (!GameLayout::ReadGameFile("/Layout/fukidashiInfo/fukidashiInfo.arc", arc)) {
+        return;
+    }
+    const auto add = [&](const char* name, const uint8_t* rgba) {
+        std::vector<uint8_t> tpl;
+        if (!GameLayout::ArchiveFile(arc, name, tpl)) {
+            return;
+        }
+        std::vector<uint8_t> source;
+        uint32_t width = 0, height = 0, format = 0;
+        if (!TplImage(tpl, source, width, height, format)) {
+            return;
+        }
+        ShakeTexture texture;
+        texture.source = std::move(source);
+        texture.width = width;
+        texture.height = height;
+        texture.format = format;
+        texture.rgba = rgba;
+        texture.rgbaWidth = ControllerTilt::kWidth;
+        texture.rgbaHeight = ControllerTilt::kHeight;
+        g_state.tiltTextures.push_back(std::move(texture));
+    };
+    for (size_t i = 0; i < kRemote.size(); ++i) {
+        add(kRemote[i], kFrames[i]);
+    }
+    for (const char* name : kHands) {
+        add(name, kBlank.data());
+    }
+    const size_t base = g_state.sheets.size() + g_state.icons.size() + g_state.shakeTextures.size();
+    for (size_t i = 0; i < g_state.tiltTextures.size(); ++i) {
+        if (base + i >= kOverrideSlots) {
+            g_state.tiltTextures.resize(i);
+            break;
+        }
+        g_state.tiltTextures[i].slot = static_cast<uint32_t>(base + i);
+    }
+}
+
+void LoadOnce() {"""
+    text = _replace_once(text, "void LoadOnce() {", tilt_loader, "key_caps LoadTilt insertion")
+    text = _replace_once(text, "    LoadIcons();\n    LoadShake();\n}",
+                         "    LoadIcons();\n    LoadShake();\n    LoadTilt();\n}", "key_caps LoadTilt call")
+    tilt_loop = """    for (const ShakeTexture& texture : g_state.tiltTextures) {
+        if (!showShake) {
+            AuroraSetTextureOverride(texture.slot, nullptr, 0, 0, 0, 0, nullptr, 0, 0);
+            continue;
+        }
+        AuroraSetTextureOverride(texture.slot, texture.source.data(), static_cast<uint32_t>(texture.source.size()),
+                                 texture.width, texture.height, texture.format, texture.rgba, texture.rgbaWidth,
+                                 texture.rgbaHeight);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();"""
+    text = _replace_once(text, "    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();",
+                         tilt_loop, "key_caps tilt overrides")
+    write(key_caps, text)
+    report.append("controller-tilt tutorial art replaces the Wii Remote tilt pictures")
+
+
+def patch_title_logo(repo: pathlib.Path, report: list[str]) -> None:
+    """Replace the in-game title-screen logo texture with the New Super Mario Bros. MAC logo."""
+    root = pathlib.Path(__file__).resolve().parent
+    frame = root / "macos/title-logo.png"
+    if not frame.exists():
+        sys.exit(f"missing title logo image: {frame}")
+    width, height, rgba = _decode_png_rgba(frame)
+    if width != 630 or height != 260:
+        sys.exit(f"{frame}: expected 630x260, got {width}x{height}")
+    lines = [
+        "// Generated by apply-patches.py from macos/title-logo.png.",
+        "#pragma once",
+        "",
+        "#include <cstdint>",
+        "",
+        "namespace ControllerTitleLogo {",
+        "inline constexpr uint32_t kWidth = 630;",
+        "inline constexpr uint32_t kHeight = 260;",
+        f"inline constexpr uint8_t kPixels[{len(rgba)}] = {{",
+    ]
+    for i in range(0, len(rgba), 24):
+        lines.append("    " + ",".join(f"0x{value:02X}" for value in rgba[i:i + 24]) + ",")
+    lines.extend(["};", "}", ""])
+    header_text = "\n".join(lines)
+    header_path = repo / "runtime/src/controller_title_logo.hpp"
+    changed_header = not header_path.exists() or header_path.read_text() != header_text
+    if changed_header:
+        header_path.write_text(header_text)
+        report.append("title-logo frame header generated")
+
+    key_caps = repo / "runtime/src/key_caps.cpp"
+    text = read(key_caps)
+    if "controller_title_logo.hpp" in text:
+        report.append("title-screen logo already patched")
+        return
+    text = _replace_once(text, '#include "controller_tilt_frames.hpp"',
+                         '#include "controller_tilt_frames.hpp"\n#include "controller_title_logo.hpp"',
+                         "key_caps title logo include")
+    text = _replace_once(text, """    std::vector<ShakeTexture> tiltTextures;
+    bool shakeShown = false;""", """    std::vector<ShakeTexture> tiltTextures;
+    ShakeTexture titleLogo;
+    bool hasTitleLogo = false;
+    bool titleLogoApplied = false;
+    bool shakeShown = false;""", "key_caps title logo state")
+    loader = """// The title screen logo texture (US openingTitle layout): always replaced by the MAC title logo.
+void LoadTitleLogo() {
+    std::vector<uint8_t> arc, tpl;
+    if (!GameLayout::ReadGameFile("/US/Layout/openingTitle/openingTitle.arc", arc) ||
+        !GameLayout::ArchiveFile(arc, "wiiMario_Title_logo_local_00.tpl", tpl)) {
+        return;
+    }
+    ShakeTexture texture;
+    if (!TplImage(tpl, texture.source, texture.width, texture.height, texture.format)) {
+        return;
+    }
+    texture.rgba = ControllerTitleLogo::kPixels;
+    texture.rgbaWidth = ControllerTitleLogo::kWidth;
+    texture.rgbaHeight = ControllerTitleLogo::kHeight;
+    const size_t slot = g_state.sheets.size() + g_state.icons.size() + g_state.shakeTextures.size() +
+                        g_state.tiltTextures.size();
+    if (slot >= kOverrideSlots) {
+        return;
+    }
+    texture.slot = static_cast<uint32_t>(slot);
+    g_state.titleLogo = std::move(texture);
+    g_state.hasTitleLogo = true;
+}
+
+void LoadOnce() {"""
+    text = _replace_once(text, "void LoadOnce() {", loader, "key_caps LoadTitleLogo insertion")
+    text = _replace_once(text, "    LoadIcons();\n    LoadShake();\n    LoadTilt();\n}",
+                         "    LoadIcons();\n    LoadShake();\n    LoadTilt();\n    LoadTitleLogo();\n}",
+                         "key_caps LoadTitleLogo call")
+    text = _replace_once(text, """    const std::string signature = any ? Signature(cells) : std::string();
+    if (signature == g_state.signature && scale == g_state.scale && showShake == g_state.shakeShown) {
+        return;
+    }""", """    const std::string signature = any ? Signature(cells) : std::string();
+    if (signature == g_state.signature && scale == g_state.scale && showShake == g_state.shakeShown &&
+        (!g_state.hasTitleLogo || g_state.titleLogoApplied)) {
+        return;
+    }""", "key_caps title logo update condition")
+    text = _replace_once(text, """    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();""",
+                         """    if (g_state.hasTitleLogo && !g_state.titleLogoApplied) {
+        const ShakeTexture& texture = g_state.titleLogo;
+        AuroraSetTextureOverride(texture.slot, texture.source.data(), static_cast<uint32_t>(texture.source.size()),
+                                 texture.width, texture.height, texture.format, texture.rgba, texture.rgbaWidth,
+                                 texture.rgbaHeight);
+        g_state.titleLogoApplied = true;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();""",
+                         "key_caps title logo override")
+    write(key_caps, text)
+    report.append("title-screen logo replaced with macos/title-logo.png")
+
+
+def patch_keyboard_defaults(repo: pathlib.Path, report: list[str]) -> None:
+    """Use the requested keyboard layout: A/D move, Space/W jump, S down, arrows tilt, LShift run, LAlt shake."""
+    path = repo / "runtime/src/keybinds.cpp"
+    text = read(path)
+    old = """        {"up", "Up", {SDL_SCANCODE_UP}},
+        {"down", "Down", {SDL_SCANCODE_DOWN MOUSE_DEFAULT(SDL_BUTTON_RIGHT)}},  // right click crouches
+        {"left", "Left", {SDL_SCANCODE_LEFT}},
+        {"right", "Right", {SDL_SCANCODE_RIGHT}},
+        {"jump", "Jump (2)", {SDL_SCANCODE_X, SDL_SCANCODE_SPACE}},
+        {"run", "Run / Fire (1)", {SDL_SCANCODE_Z, SDL_SCANCODE_LSHIFT}},
+        {"a", "A", {SDL_SCANCODE_B}},
+        {"shake", "Shake (Spin)", {SDL_SCANCODE_C, SDL_SCANCODE_LCTRL}},
+        {"tilt_left", "Tilt Left", {SDL_SCANCODE_Q}},
+        {"tilt_right", "Tilt Right", {SDL_SCANCODE_E}},"""
+    new = """        {"up", "Up", {SDL_SCANCODE_UP}},
+        {"down", "Down", {SDL_SCANCODE_S}},
+        {"left", "Left", {SDL_SCANCODE_A}},
+        {"right", "Right", {SDL_SCANCODE_D}},
+        {"jump", "Jump (2)", {SDL_SCANCODE_SPACE, SDL_SCANCODE_W}},
+        {"run", "Run / Fire (1)", {SDL_SCANCODE_LSHIFT}},
+        {"a", "A", {SDL_SCANCODE_B}},
+        {"shake", "Shake (Spin)", {SDL_SCANCODE_LALT}},
+        {"tilt_left", "Tilt Left", {SDL_SCANCODE_LEFT}},
+        {"tilt_right", "Tilt Right", {SDL_SCANCODE_RIGHT}},"""
+    if new in text:
+        report.append("custom keyboard defaults already applied")
+        return
+    text = _replace_once(text, old, new, "keyboard defaults")
+    write(path, text)
+    report.append("keyboard defaults: A/D move, Space/W jump, S down, arrows tilt, LShift run, LAlt shake")
+
+
+def patch_skip_boot_screens(repo: pathlib.Path, report: list[str]) -> None:
+    """Advance the two boot info screens (Wii Remote sideways, wrist strap) straight to the title."""
+    source = repo / "runtime/src/virtual_remote.cpp"
+    text = read(source)
+    if "Skip the two boot information screens" in text:
+        report.append("boot info screens already auto-skipped")
+        return
+    old = """    // Reverse Tilt QoL: whatever the tilt came from (motion sensors, a stick, keys), mirrored.
+    if (Keybinds::ReverseTilt()) {
+        intent.tilt = -intent.tilt;
+    }"""
+    new = """    // Skip the two boot information screens (hold the Wii Remote sideways, wrist strap warning):
+    // while the game is in its boot scene, pulse 2/A on player 1's remote until it reaches the title.
+    if (chan == 0 && GameMenus::CurrentScene() == 0x000) {
+        if (((SDL_GetTicksNS() / 100'000'000ull) & 1ull) == 0) {
+            intent.buttons |= kWpadTwo | kWpadA;
+        }
+    }
+    // Reverse Tilt QoL: whatever the tilt came from (motion sensors, a stick, keys), mirrored.
+    if (Keybinds::ReverseTilt()) {
+        intent.tilt = -intent.tilt;
+    }"""
+    text = _replace_once(text, old, new, "boot screen auto-skip")
+    write(source, text)
+    report.append("boot info screens auto-advance to the title screen")
+
+
+def patch_keyboard_player_routing(repo: pathlib.Path, report: list[str]) -> None:
+    """Give the built-in keyboard remote its own player slot and follow only player 1's prompts.
+
+    The keyboard is one player like a controller is: it takes the first port no gamepad occupies
+    (P2 beside one controller, P1 when there is none), so a one-controller two-player game can use
+    the controller for P1 and the keyboard for P2. Player 2's keyboard presses no longer change the
+    on-screen button prompts; those follow player 1's active device only.
+    """
+    header = repo / "runtime/include/virtual_remote.h"
+    text = read(header)
+    if "KeyboardPort()" in text:
+        report.append("keyboard player routing already patched")
+        return
+
+    text = _replace_once(text, """// True when `chan` should report a connected Wii Remote driven by a keyboard or gamepad.
+bool Present(uint32_t chan);""", """// True when `chan` should report a connected Wii Remote driven by a keyboard or gamepad.
+bool Present(uint32_t chan);
+// The player slot (0-3) the built-in keyboard remote drives, or -1 when it is not in use.
+int KeyboardPort() noexcept;""", "virtual_remote.h KeyboardPort declaration")
+    text = _replace_once(text, """// turns that into WPAD buttons, a shake and a tilt. Port 1 also always has a built-in keyboard
+// layout, so the game is playable without any setup:""", """// turns that into WPAD buttons, a shake and a tilt. The built-in keyboard layout is one player like
+// a controller: it takes the first port no gamepad occupies (P2 with one controller, P1 with none):""",
+                         "virtual_remote.h keyboard comment")
+    write(header, text)
+
+    source = repo / "runtime/src/virtual_remote.cpp"
+    text = read(source)
+    text = _replace_once(text, """uint64_t g_padsReadNs = 0;
+bool g_keyboardOnAPort = false;""", """uint64_t g_padsReadNs = 0;
+bool g_keyboardOnAPort = false;
+std::atomic<int> g_keyboardPort{-1};""", "keyboard port storage")
+    text = _replace_once(text, """    g_keyboardOnAPort = false;
+    for (uint32_t port = 0; port < PAD_MAX_CONTROLLERS; ++port) {
+        uint32_t count = 0;
+        if (PADGetKeyButtonBindings(port, &count) != nullptr) {
+            g_keyboardOnAPort = true;
+        }
+    }
+}""", """    g_keyboardOnAPort = false;
+    for (uint32_t port = 0; port < PAD_MAX_CONTROLLERS; ++port) {
+        uint32_t count = 0;
+        if (PADGetKeyButtonBindings(port, &count) != nullptr) {
+            g_keyboardOnAPort = true;
+        }
+    }
+    // The built-in keyboard remote is one player like a controller is: it takes the first port no
+    // gamepad or Wii Remote occupies. With one controller that makes P1 the controller and P2 the
+    // keyboard; with none the keyboard is P1; ports with an explicit F10 keyboard setup keep their
+    // own bindings and this built-in path stays off.
+    int keyboardPort = -1;
+    if (!g_keyboardOnAPort) {
+        for (uint32_t port = 0; port < PAD_MAX_CONTROLLERS; ++port) {
+            if (PADGetIndexForPort(port) < 0) {
+                keyboardPort = static_cast<int>(port);
+                break;
+            }
+        }
+    }
+    g_keyboardPort.store(keyboardPort, std::memory_order_relaxed);
+}""", "keyboard port selection")
+    text = _replace_once(text, """    void Update(bool down, bool applies, Intent& intent) {
+        const uint64_t now = SDL_GetTicksNS();
+        const auto player = [] { return NetplaySession::Active() ? NetplaySession::GetStatus().localSlot : 0; };""",
+                         """    void Update(bool down, bool applies, Intent& intent, uint32_t port = 0) {
+        const uint64_t now = SDL_GetTicksNS();
+        const uint32_t player = NetplaySession::Active() ? NetplaySession::GetStatus().localSlot : port;""",
+                         "SmartSpin port")
+    text = _replace_once(text, "if (GameMenus::PlayerInSpinnableAir(player(), &moving)) {",
+                         "if (GameMenus::PlayerInSpinnableAir(player, &moving)) {", "SmartSpin rising check")
+    text = _replace_once(text, "GameMenus::PlayerInSpinnableAir(player(), nullptr, &onSpringboard);",
+                         "GameMenus::PlayerInSpinnableAir(player, nullptr, &onSpringboard);", "SmartSpin springboard check")
+    text = _replace_once(text, "if (!GameMenus::PlayerInSpinnableAir(player())) {",
+                         "if (!GameMenus::PlayerInSpinnableAir(player)) {", "SmartSpin waiting check")
+    text = _replace_once(text, """// The built-in layout for port 1, used while no port has aurora's keyboard switched on.
+Intent KeyboardIntent() {""", """// The built-in keyboard layout (one virtual remote; KeyboardPort picks its player slot).
+Intent KeyboardIntent(uint32_t port) {""", "KeyboardIntent signature")
+    text = _replace_once(text, "space.Update(spaceDown, Bound(kJump, SDL_SCANCODE_SPACE), intent);",
+                         "space.Update(spaceDown, Bound(kJump, SDL_SCANCODE_SPACE), intent, port);",
+                         "KeyboardIntent SmartSpin port")
+    text = _replace_once(text, """    std::lock_guard<std::mutex> lock(g_mutex);
+    RefreshPadsLocked();
+    return chan == 0 || g_pads[chan].err == PAD_ERR_NONE;
+}""", """    std::lock_guard<std::mutex> lock(g_mutex);
+    RefreshPadsLocked();
+    const int keyboardPort = g_keyboardPort.load(std::memory_order_relaxed);
+    return chan == 0 || g_pads[chan].err == PAD_ERR_NONE || keyboardPort == static_cast<int>(chan);
+}""", "Present keyboard port")
+    text = _replace_once(text, """    std::lock_guard<std::mutex> lock(g_mutex);
+    RefreshPadsLocked();
+    const bool pad = g_pads[chan].err == PAD_ERR_NONE;
+    if (chan != 0 && !pad) {
+        return false;
+    }""", """    std::lock_guard<std::mutex> lock(g_mutex);
+    RefreshPadsLocked();
+    const int keyboardPort = g_keyboardPort.load(std::memory_order_relaxed);
+    const bool keyboardHere = keyboardPort == static_cast<int>(chan);
+    const bool pad = g_pads[chan].err == PAD_ERR_NONE;
+    if (chan != 0 && !pad && !keyboardHere) {
+        return false;
+    }""", "Sample keyboard port")
+    text = _replace_once(text, """    if (chan == 0 && !g_keyboardOnAPort) {
+        const Intent keyboard = KeyboardIntent();
+        PromptStyle::NoteKeyboard(keyboard.buttons);  // the prompts show the keys
+        merge(keyboard);
+    }""", """    if (keyboardHere) {
+        const Intent keyboard = KeyboardIntent(chan);
+        if (chan == 0) {
+            // Only player 1's keyboard changes the prompts; player 2's keyboard stays silent.
+            const uint32_t activity = keyboard.buttons | (keyboard.shake ? 0x10000u : 0u) |
+                                      (keyboard.tilt > 0.0f ? 0x20000u : keyboard.tilt < 0.0f ? 0x40000u : 0u);
+            PromptStyle::NoteKeyboard(activity);
+        }
+        merge(keyboard);
+    }""", "Sample keyboard merge")
+    text = _replace_once(text, """bool ControllerMotion() {
+    return g_p1ControllerMotion.load(std::memory_order_relaxed);
+}""", """bool ControllerMotion() {
+    return g_p1ControllerMotion.load(std::memory_order_relaxed);
+}
+
+int KeyboardPort() noexcept {
+    return g_keyboardPort.load(std::memory_order_relaxed);
+}""", "KeyboardPort definition")
+    write(source, text)
+
+    prompt = repo / "runtime/src/prompt_style.cpp"
+    text = read(prompt)
+    text = _replace_once(text, """#include "runtime_log.h"
+#include "wii_remote_input.h\"""", """#include "runtime_log.h"
+#include "virtual_remote.h"
+#include "wii_remote_input.h\"""", "prompt_style include")
+    text = _replace_once(text, """// A gamepad SDL's Wii driver reports for a real Wii Remote is the Wii Remote, not a controller.
+bool IsWiiPad(SDL_JoystickID id) {
+    SDL_Gamepad* pad = aurora::sdl::GetGamepadFromID(id);
+    const char* name = pad != nullptr ? aurora::sdl::GetGamepadName(pad) : nullptr;
+    const WiiRemoteInput::Kind kind = WiiRemoteInput::KindForName(name);
+    return kind != WiiRemoteInput::Kind::NotWii && kind != WiiRemoteInput::Kind::WiiUPro;
+}""", """// A gamepad SDL's Wii driver reports for a real Wii Remote is the Wii Remote, not a controller.
+bool IsWiiPad(SDL_JoystickID id) {
+    SDL_Gamepad* pad = aurora::sdl::GetGamepadFromID(id);
+    const char* name = pad != nullptr ? aurora::sdl::GetGamepadName(pad) : nullptr;
+    const WiiRemoteInput::Kind kind = WiiRemoteInput::KindForName(name);
+    return kind != WiiRemoteInput::Kind::NotWii && kind != WiiRemoteInput::Kind::WiiUPro;
+}
+
+// Prompts follow player 1 only: player 2's controller or keyboard must not change them.
+bool PlayerOnePad(SDL_JoystickID id) {
+    SDL_Gamepad* pad = aurora::sdl::GetGamepadFromID(id);
+    return pad != nullptr && aurora::sdl::GetGamepadPlayerIndex(pad) == 0;
+}
+
+bool KeyboardIsPlayerOne() {
+    if (VirtualRemote::KeyboardPort() == 0) {
+        return true;
+    }
+    uint32_t count = 0;
+    return PADGetKeyButtonBindings(0, &count) != nullptr;
+}""", "prompt_style player-one helpers")
+    text = _replace_once(text, """    case SDL_EVENT_KEY_DOWN:
+        if (!event.key.repeat && !Hotkey(event.key)) {
+            Set(Style::Keyboard, "a key");
+        }
+        break;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        Set(IsWiiPad(event.gbutton.which) ? Style::Wii : Style::Controller, "a button");
+        break;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+        // A stick or trigger pushed well past its rest (16384 of 32767, as the bindings' captures).
+        const int value = event.gaxis.value;
+        if ((value >= 16384 || value <= -16384) && !IsWiiPad(event.gaxis.which)) {
+            Set(Style::Controller, "a stick");
+        }
+        break;
+    }""", """    case SDL_EVENT_KEY_DOWN:
+        if (!event.key.repeat && !Hotkey(event.key) && KeyboardIsPlayerOne()) {
+            Set(Style::Keyboard, "a key");
+        }
+        break;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        if (PlayerOnePad(event.gbutton.which)) {
+            Set(IsWiiPad(event.gbutton.which) ? Style::Wii : Style::Controller, "a button");
+        }
+        break;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+        // A stick or trigger pushed well past its rest (16384 of 32767, as the bindings' captures).
+        const int value = event.gaxis.value;
+        if ((value >= 16384 || value <= -16384) && PlayerOnePad(event.gaxis.which) && !IsWiiPad(event.gaxis.which)) {
+            Set(Style::Controller, "a stick");
+        }
+        break;
+    }""", "prompt_style OnSdlEvent player one")
+    text = _replace_once(text, """    const uint32_t pressed = held & ~s_last[port];
+    s_last[port] = held;
+    if (pressed != 0) {
+        Set(Style::Controller, "a controller");
+    }""", """    const uint32_t pressed = held & ~s_last[port];
+    s_last[port] = held;
+    if (pressed != 0 && port == 0) {
+        Set(Style::Controller, "a controller");
+    }""", "prompt_style NoteController player one")
+    text = _replace_once(text, """    const uint32_t pressed = held & ~s_last[source];
+    s_last[source] = held;
+    if (pressed != 0) {
+        Set(Style::Wii, "a Wii Remote");
+    }""", """    const uint32_t pressed = held & ~s_last[source];
+    s_last[source] = held;
+    if (pressed != 0 && (source == 0 || source == kTouchSource)) {
+        Set(Style::Wii, "a Wii Remote");
+    }""", "prompt_style NoteWiiRemote player one")
+    write(prompt, text)
+    report.append("keyboard is its own player slot; prompts follow player 1's device")
 
 
 def patch_netplay_latency(repo: pathlib.Path, report: list[str]) -> None:
@@ -601,6 +1414,13 @@ def main() -> None:
     report: list[str] = []
     patch_bca(repo, report)
     patch_macos_netplay(repo, report)
+    patch_macos_guest_temp(repo, report)
+    patch_controller_shake(repo, report)
+    patch_controller_tilt(repo, report)
+    patch_title_logo(repo, report)
+    patch_skip_boot_screens(repo, report)
+    patch_keyboard_player_routing(repo, report)
+    patch_keyboard_defaults(repo, report)
     patch_labels(repo, report)
     patch_label_config(repo, report)
     patch_lan_beta(repo, report)

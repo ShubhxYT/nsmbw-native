@@ -5,7 +5,7 @@
 #   1. checks the machine and the toolchain (Xcode CLT, cmake, ninja, dotnet 8, python3)
 #   2. fetches nodtool if it is missing (used to extract the disc)
 #   3. clones the recompilation source into <out>/repo (or reuses one)
-#   4. applies the three local fixes this port needs, idempotently
+#   4. applies the local fixes this port needs, idempotently
 #   5. extracts your disc and prepares the translator's inputs
 #   6. builds the translator, translates the game, compiles the runtime
 #   7. packs the result as "New Super Mario Bros. Wii.app" with the game data inside
@@ -22,7 +22,7 @@
 #   --out DIR         work + output folder                 [default: ~/wii-port/nsmbw-build]
 #   --repo DIR        an existing checkout of the source    [default: <out>/repo]
 #   --build-dir DIR   CMake build folder                    [default: <out>/build]
-#   --icon PNG        app icon (any size)                   [optional]
+#   --icon PNG        app icon (default: macos/AppIcon.png)
 #   --jobs N          parallel compile jobs                 [default: all cores]
 #   --no-app          stop after the binary, skip the .app
 #   --translate-only  stop after the translated sources (the iOS build uses this)
@@ -31,6 +31,7 @@
 #
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_URL="https://github.com/WitherBlitz/NSMB-Wii-Multiplayer-Recompilation.git"
 APP_NAME="New Super Mario Bros. Wii"
 GAME_ID="SMNE01"
@@ -71,6 +72,9 @@ done
 [[ "$(uname -s)" == "Darwin" ]] || die "this script builds the macOS app; run it on macOS"
 [[ "$(uname -m)" == "arm64" ]] || die "this needs an Apple silicon Mac (arm64)"
 [[ -n "$DISC" || -n "$DISC_DIR" ]] || die "give --disc <image> or --disc-dir <extracted disc> (--help)"
+if [[ -z "$ICON" && -f "$SCRIPT_DIR/macos/AppIcon.png" ]]; then
+    ICON="$SCRIPT_DIR/macos/AppIcon.png"
+fi
 
 REPO="${REPO:-$OUT/repo}"
 BUILD_DIR="${BUILD_DIR:-$OUT/build}"
@@ -132,7 +136,6 @@ fi
 
 # ---------------------------------------------------------------- 4. fixes
 step "Applying this port's fixes (idempotent)"
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 python3 "$SCRIPT_DIR/apply-patches.py" "$REPO" || die "could not apply the port's fixes"
 
 # ---------------------------------------------------------------- 5. disc
@@ -211,8 +214,9 @@ if [[ $MAKE_APP -eq 1 ]]; then
 
     cp "$BUILD_DIR/WiiCompiled" "$APP/Contents/MacOS/bin/WiiCompiled"
     chmod +x "$APP/Contents/MacOS/bin/WiiCompiled"
-    for asset in dsp_coef.bin initial_pipeline_cache.db wii_bootstrap; do
-        [[ -e "$BUILD_DIR/$asset" ]] && cp -R "$BUILD_DIR/$asset" "$APP/Contents/MacOS/bin/"
+    for asset in dsp_coef.bin initial_pipeline_cache.db cacert.pem wii_bootstrap; do
+        [[ -e "$BUILD_DIR/$asset" ]] || die "the build did not produce $asset (expected in $BUILD_DIR)"
+        cp -R "$BUILD_DIR/$asset" "$APP/Contents/MacOS/bin/"
     done
     cp -R "$DISC_DIR" "$APP/Contents/Resources/game"
 
@@ -274,6 +278,9 @@ $ICON_KEY
 </plist>
 PLIST
 
+    codesign --force --sign - "$APP/Contents/MacOS/bin/WiiCompiled" >/dev/null 2>&1 || true
+    # The bundle's MacOS/bin folder holds the runtime assets (wii_bootstrap etc.), so nested code
+    # discovery is needed for a valid bundle signature.
     codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || info "ad-hoc signing skipped"
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" >/dev/null 2>&1 || true
 

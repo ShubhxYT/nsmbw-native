@@ -44,7 +44,8 @@ This is a build kit, not a game. It contains no game code, no assets, no keys an
 ```
 
 You get `~/wii-port/nsmbw-build/New Super Mario Bros. Wii.app` (self-contained: the game data is
-inside the bundle) plus a Finder alias on your Desktop. Open it like any app.
+inside the bundle, with `macos/AppIcon.png` as its default icon) plus a Finder alias on your Desktop.
+Open it like any app; pass `--icon` to use another PNG.
 
 ### Windows
 
@@ -101,6 +102,9 @@ if it lives elsewhere.
 
 Allow about 10 GB free for the first build. Reruns reuse the translated code and compiled objects.
 Use `--disc-dir` or `-DiscDir` for an extracted disc and `--icon` or `-Icon` for a custom HOME icon.
+For a smaller installer, add `--sd-assets` on macOS or Linux or `-SdAssets` on Windows. Copy the
+extracted `sys/` and `files/` folders to `sdmc:/switch/aaa-nsmbw/` once. Later SD-assets builds
+reuse them and keep the same Switch profile saves.
 See the [Switch rebuild guide](docs/REBUILD.md#standalone-nsp-builder) for details.
 
 ### Useful options
@@ -110,7 +114,7 @@ See the [Switch rebuild guide](docs/REBUILD.md#standalone-nsp-builder) for detai
 | `--disc-dir DIR` | `-DiscDir DIR` | reuse an already extracted disc (`sys/` + `files/`) |
 | `--out DIR` | `-Out DIR` | work and output folder |
 | `--repo DIR` | `-Repo DIR` | reuse an existing checkout of the source |
-| `--icon PNG` | — | app icon (macOS) |
+| `--icon PNG` | — | app icon (macOS; defaults to `macos/AppIcon.png`) |
 | `--no-app` | — | stop at the binary |
 | `--clean` | `-Clean` | wipe the work folder first |
 
@@ -135,8 +139,8 @@ See the [Switch rebuild guide](docs/REBUILD.md#standalone-nsp-builder) for detai
 
 ## What the scripts fix
 
-The desktop port needs five changes on top of the upstream sources. `apply-patches.py` applies them
-idempotently and reports each one, so reruns are safe:
+The desktop port needs a small set of changes on top of the upstream sources. `apply-patches.py`
+applies them idempotently and reports each one, so reruns are safe:
 
 1. **Boot hang at the disc's BCA check.** `DVDCheckDiskBca` waits for a DI interrupt no host raises,
    so the game spins forever after its engine initialises. Answered natively, the way an emulator
@@ -149,6 +153,18 @@ idempotently and reports each one, so reruns are safe:
    12 ms, rounded down and capped at 8 frames, which stalls on any real connection and then skips
    frames to catch up. It now covers the measured ping and jitter, the player count, and can be set
    by hand in F10 › LAN (`[netplay] input_delay`).
+6. **Latency readout.** A session shows `N ms  delay N` at the top of the screen — the worst round
+   trip to each peer and the input delay in force — so the knob above can be tuned against what the
+   link is actually doing. See [troubleshooting.md](docs/troubleshooting.md#remote-play-hitches-then-skips-ahead).
+7. **Keyboard is its own player.** The built-in keyboard takes the first player slot no gamepad or
+   Wii Remote occupies (player 2 beside one controller, player 1 with none), joining as a normal
+   second Wii Remote on Space/X, and button prompts follow player 1's device only.
+8. **Keyboard defaults.** A/D move, Space/W jump, S down, arrow keys tilt, Left Shift runs and Left
+   Alt shakes. Bindings can still be changed in F10.
+9. **Boot tutorial auto-skip.** The two boot information screens advance straight to the title.
+10. **Controller tutorial art.** The shake and tilt tutorial speech bubbles show keyed controller
+    frames from `macos/controller-shake/` and `macos/controller-tilt/` instead of Wii Remote art.
+11. **Title-screen logo.** The title screen uses `macos/title-logo.png`.
 
 The iOS build adds `patches/ios-port.patch` on top: an iOS platform branch, a launch-time guest
 memory base, a temp-file backing for guest RAM, the `UIApplicationMain` entry through SDL, in-bundle
