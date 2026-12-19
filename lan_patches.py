@@ -2681,7 +2681,7 @@ bool ManualRelaunchRequired();""",
         text = _replace_once(
             text,
             """bool RestartProcess() {""",
-            """bool ManualRelaunchRequired() {
+            """bool IosManualRelaunchRequired() {
 #if defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
     return true;
 #else
@@ -2698,7 +2698,7 @@ bool RestartProcess() {""",
     if (!RestartProcess()) {
         RT_LOGF(RT_TAG_RUNTIME, "netplay: restarting into the session failed\\n");""",
             """    WindowPlacementPersistence::Flush(true);
-    if (ManualRelaunchRequired()) {
+    if (IosManualRelaunchRequired()) {
         RT_LOGF(RT_TAG_RUNTIME,
                 "netplay: session %llu files are ready; iOS must close and reopen the app to enter it\\n",
                 static_cast<unsigned long long>(plan.sessionId));
@@ -2711,7 +2711,7 @@ bool RestartProcess() {""",
         text = _replace_once(
             text,
             """    if (created <= 0 || now - created > 120 || now < created - 5) {""",
-            """    const long long sessionFreshness = ManualRelaunchRequired() ? 600 : 120;
+            """    const long long sessionFreshness = IosManualRelaunchRequired() ? 600 : 120;
     if (created <= 0 || now - created > sessionFreshness || now < created - 5) {""",
             "iOS longer pending session freshness",
         )
@@ -2727,7 +2727,7 @@ bool RestartProcess() {""",
             """void EndSession() {
     PrepareToLeave();
     WindowPlacementPersistence::Flush(true);
-    if (ManualRelaunchRequired()) {
+    if (IosManualRelaunchRequired()) {
         RT_LOGF(RT_TAG_RUNTIME, "netplay: iOS session ended; exiting so the next launch can reopen the lobby\\n");
         std::_Exit(0);
     }
@@ -2809,5 +2809,16 @@ bool RestartProcess() {""",
             "iOS initial join grace",
         )
         _write(session, text)
+
+    # Make the public NetplayStart::ManualRelaunchRequired() wrapper available outside the anonymous namespace.
+    text = _read(start)
+    if "bool ManualRelaunchRequired() {\n    return IosManualRelaunchRequired();\n}" not in text:
+        text = _replace_once(
+            text,
+            "} // namespace\n\nbool Restart(const NetplayLobby::Plan& plan) {",
+            "} // namespace\n\nbool ManualRelaunchRequired() {\n    return IosManualRelaunchRequired();\n}\n\nbool Restart(const NetplayLobby::Plan& plan) {",
+            "public ManualRelaunchRequired wrapper",
+        )
+        _write(start, text)
 
     report.append("LAN iOS: manual relaunch session files/message and longer initial join grace")
