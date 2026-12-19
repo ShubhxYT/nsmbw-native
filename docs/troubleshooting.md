@@ -80,12 +80,14 @@ session. Every device must hold a frame until all players' inputs for it have ar
 is smaller than the time the slowest input needs, the frame waits — everyone freezes — and then the
 frames already sitting there run back to back, which looks like the game skipping to catch up.
 
-- **F10 › LAN › Input delay** is the knob. `auto` sizes it from the room's ping and jitter at the
-  moment the room starts; it is read when a room starts, not live.
+- **F10 › LAN › Input delay** is the knob. `auto` sizes it from the room's ping and jitter and then
+  adjusts it live during play: the host raises the delay when stalls are reported and lowers it
+  slowly once the link is stable. Setting a number pins that fixed delay instead.
 - The top of the screen shows `N ms  delay N` for the whole session: the round trip (a client to the
-  host, the host each client) and the delay in force. Watch those two while tuning rather than the
-  game's feel alone.
-- Raise it if it hitches and skips. Lower it if every button feels late and it never hitches.
+  host, the host each client) and the current delay in force. Watch those two while tuning rather
+  than the game's feel alone.
+- If auto is still catching up on a rough link, wait a few seconds for it to settle; a manual value
+  can pin it if needed. Lower a manual value if every button feels late and it never hitches.
 - A two player session needs roughly half the ping; three or four players need roughly the whole
   ping, because the host relays each client's input to the others.
 - If it needs more than about 8 frames (135 ms) to stay smooth, the route is the problem: check
@@ -112,12 +114,16 @@ buffer exists to absorb.
 LAN play is **beta**.
 
 - Both players must be on the same build and the same game version.
-- Discovery is UDP broadcast on **52130**; a firewall blocking it stops rooms from appearing. For
-  remote play, use Tailscale — the lobby asks `tailscale status` for peers by itself, and you can add a
-  device by hand under F10 › LAN.
-- A room that lists but will not start usually means one side failed the session restart. On macOS
-  that was an upstream gap; the patch in this repo fixes it. Run
-  `apply-patches.py <repo>` and check it reports "macOS netplay restart added".
+- Discovery is UDP broadcast on **52130**, with multicast as a fallback; a firewall blocking both
+  stops rooms from appearing. For remote play, use Tailscale — the lobby asks `tailscale status` for
+  peers by itself, and you can add a device by hand under F10 › LAN.
+- If a room lists but a join times out, the lobby tries the host's other advertised addresses before
+  giving up. A room start that fails sends progress/status messages and returns everyone to the room
+  instead of hanging; start again once the connection is back. On macOS, if the app dies at
+  "restarting into session", run `apply-patches.py <repo>` and check it reports "macOS netplay
+  restart added".
+- If a player leaves or a desync is detected, the session pauses and shows what happened; confirm the
+  modal to end the session cleanly (the host keeps the session save).
 - Only the host keeps progress: a session plays on the host's save, and it is written back when the
   host leaves (or recovered at next launch if it was killed).
 

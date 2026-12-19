@@ -23,6 +23,8 @@ upstream sources, not a preference:
   9. LAN beta label  rooms can fail to start, so the player is told before joining one.
  10. Input buffer   size the lockstep buffer from the measured ping, jitter and player count.
  11. Ping readout   show the session's round trip and input delay on screen.
+ 12. LAN stability  reliable start acknowledgement, adaptive input delay, clean leave/end handling,
+                    desync diagnostics and save-transfer progress for desktop LAN play.
 """
 import hashlib
 import pathlib
@@ -30,6 +32,8 @@ import re
 import struct
 import sys
 import zlib
+
+from lan_patches import patch_lan_stability
 
 
 def read(path: pathlib.Path) -> str:
@@ -1439,6 +1443,7 @@ def main() -> None:
     patch_lan_beta(repo, report)
     patch_netplay_latency(repo, report)
     patch_ping_hud(repo, report)
+    patch_lan_stability(repo, report)
     if disc is not None:
         patch_variant_hash(repo, disc, report)
     for line in report:

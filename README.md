@@ -165,6 +165,12 @@ applies them idempotently and reports each one, so reruns are safe:
 10. **Controller tutorial art.** The shake and tilt tutorial speech bubbles show keyed controller
     frames from `macos/controller-shake/` and `macos/controller-tilt/` instead of Wii Remote art.
 11. **Title-screen logo.** The title screen uses `macos/title-logo.png`.
+12. **Desktop LAN stability.** Room starts wait for an explicit acknowledgement and retransmit it,
+    cancelled starts recover cleanly, save transfer shows progress with adaptive timeouts, joining
+    tries the host's other advertised addresses and multicast is a discovery fallback, the auto
+    input delay adapts live to stalls/jitter, leaving ends the session cleanly for everyone, and a
+    desync freezes with a diagnostic modal instead of continuing silently. See
+    [how-it-works.md](docs/how-it-works.md#network-play).
 
 The iOS build adds `patches/ios-port.patch` on top: an iOS platform branch, a launch-time guest
 memory base, a temp-file backing for guest RAM, the `UIApplicationMain` entry through SDL, in-bundle
