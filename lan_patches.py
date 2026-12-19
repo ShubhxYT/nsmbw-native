@@ -1369,6 +1369,9 @@ def patch_lan_stability(repo: pathlib.Path, report: list[str]) -> None:
     patch_adaptive_plan_and_headers(repo, report)
     patch_tailscale_posix(repo, report)
     patch_lobby_test_players(repo, report)
+    patch_remaining_recovery_ui(repo, report)
+    patch_ui_clipboard_include(repo, report)
+    patch_mdns(repo, report)
 
 
 def patch_lobby_cancel(repo: pathlib.Path, report: list[str]) -> None:
@@ -1941,3 +1944,677 @@ bool LobbyTest() {
     )
     _write(ui, text)
     report.append("LAN test driver: NSMBW_LOBBY_TEST=host:3/4 opens 3- and 4-player rooms")
+
+
+def patch_remaining_recovery_ui(repo: pathlib.Path, report: list[str]) -> None:
+    """Return-to-lobby markers, fallback host UDP port, and tap-to-copy room address."""
+    # --- netplay_start: remember room info and write/read the return-to-lobby request.
+    start_h = repo / "runtime/include/netplay_start.h"
+    text = _read(start_h)
+    if "TakeReturnToLobby" not in text:
+        text = _replace_once(
+            text,
+            """// The part of EndSession that keeps the host's save and forgets the session, for a front end that
+// restarts the game itself (the Android menu).
+void PrepareToLeave();""",
+            """// The part of EndSession that keeps the host's save and forgets the session, for a front end that
+// restarts the game itself (the Android menu).
+void PrepareToLeave();
+
+// After a clean session end, the next process can reopen the LAN lobby where it left off:
+// hosts reopen a room with the same size/save, joiners go back to the room list.
+bool TakeReturnToLobby(bool& host, int& players, int& saveFile);""",
+            "return-to-lobby declaration",
+        )
+        _write(start_h, text)
+
+    start = repo / "runtime/src/netplay/netplay_start.cpp"
+    text = _read(start)
+    if "return_to_lobby.txt" not in text:
+        text = _replace_once(
+            text,
+            """std::vector<std::string> g_names;
+bool g_isHost = false;""",
+            """std::vector<std::string> g_names;
+bool g_isHost = false;
+int g_sessionPlayers = 2;
+int g_sessionSaveFile = 0;""",
+            "return-to-lobby globals",
+        )
+        text = _replace_once(
+            text,
+            """    g_names = names;
+    g_isHost = config.localSlot == 0;""",
+            """    g_names = names;
+    g_isHost = config.localSlot == 0;
+    g_sessionPlayers = config.playerCount;
+    g_sessionSaveFile = saveFile;""",
+            "remember session room info",
+        )
+        text = _replace_once(
+            text,
+            """void PrepareToLeave() {
+    NetplaySession::Shutdown();  // say goodbye to the other players before the process goes away""",
+            """bool TakeReturnToLobby(bool& host, int& players, int& saveFile) {
+    const std::filesystem::path path = NetplayDirectory() / "return_to_lobby.txt";
+    std::ifstream in(path);
+    if (!in) {
+        return false;
+    }
+    int h = 0, p = 2, f = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        const std::string key = line.substr(0, eq);
+        const int value = std::atoi(line.substr(eq + 1).c_str());
+        if (key == "host") {
+            h = value;
+        } else if (key == "players") {
+            p = value;
+        } else if (key == "save") {
+            f = value;
+        }
+    }
+    in.close();
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    if (p < 2 || p > 4 || f < 0 || f > 2) {
+        return false;
+    }
+    host = h != 0;
+    players = p;
+    saveFile = f;
+    RT_LOGF(RT_TAG_RUNTIME, "netplay: returning to the LAN lobby as %s (%d players, save %d)\\n",
+            host ? "host" : "joiner", players, saveFile);
+    return true;
+}
+
+void PrepareToLeave() {
+    NetplaySession::Shutdown();  // say goodbye to the other players before the process goes away
+    if (!g_names.empty()) {
+        std::ofstream out(NetplayDirectory() / "return_to_lobby.txt", std::ios::trunc);
+        out << "host=" << (g_isHost ? 1 : 0) << "\\n";
+        out << "players=" << g_sessionPlayers << "\\n";
+        out << "save=" << g_sessionSaveFile << "\\n";
+    }""",
+            "write return-to-lobby request",
+        )
+        _write(start, text)
+
+    # --- netplay_lobby: fallback host UDP port when 52130+ are occupied.
+    lobby = repo / "runtime/src/netplay/netplay_lobby.cpp"
+    text = _read(lobby)
+    if "hosting on fallback UDP" not in text:
+        text = _replace_once(
+            text,
+            """    if (!OpenSocket(s, Netplay::kDefaultPort)) {
+        s.roomId = 0;
+        return;
+    }
+    NoteOwnAddresses(s);""",
+            """    bool opened = false;
+    for (uint16_t candidate = Netplay::kDefaultPort; candidate < Netplay::kDefaultPort + 5; ++candidate) {
+        if (s.socket.Open(candidate)) {
+            opened = true;
+            if (candidate != Netplay::kDefaultPort) {
+                RT_LOGF(RT_TAG_RUNTIME, "netplay: port %u was busy; hosting on fallback UDP %u\\n",
+                        Netplay::kDefaultPort, candidate);
+            }
+            break;
+        }
+    }
+    if (!opened) {
+        s.phase = Phase::Failed;
+        s.message = "Another program is using the LAN play ports (UDP 52130-52134).";
+        s.roomId = 0;
+        return;
+    }
+    NoteOwnAddresses(s);""",
+            "host port fallback",
+        )
+        _write(lobby, text)
+
+    # --- netplay_ui: return to lobby after restart and tap-to-copy room address.
+    ui = repo / "runtime/src/netplay/netplay_ui.cpp"
+    text = _read(ui)
+    changed = False
+    if "kEvCopyAddress" not in text:
+        text = _replace_once(
+            text,
+            """enum Event : uint32_t {
+    kEvLeft = 1, kEvRight = 2, kEvUp = 4, kEvDown = 8, kEvConfirm = 16, kEvBack = 32,
+    kEvTab0 = 64,  // a tap on a settings tab: kEvTab0 << tab
+};""",
+            """enum Event : uint32_t {
+    kEvLeft = 1, kEvRight = 2, kEvUp = 4, kEvDown = 8, kEvConfirm = 16, kEvBack = 32,
+    kEvTab0 = 64,  // a tap on a settings tab: kEvTab0 << tab
+    kEvCopyAddress = 1u << 20,  // tap the room address to copy it
+};""",
+            "copy address event",
+        )
+        text = _replace_once(
+            text,
+            """    if (host && !lobby.hostAddresses.empty()) {
+        // What another player types into Join > Direct Connection.
+        std::string line = lobby.hostAddresses[0];
+        if (lobby.hostAddresses.size() > 1) {
+            line += "   " + lobby.hostAddresses[1];
+        }
+        Text(c, UiText::Tr("IP:Port") + "  " + line, 0, height / 2 - 72, 21, 1, 0xC8D2E6FFu);
+    }""",
+            """    if (host && !lobby.hostAddresses.empty()) {
+        // What another player types into Join > Direct Connection. Tap the row to copy it.
+        std::string line = lobby.hostAddresses[0];
+        if (lobby.hostAddresses.size() > 1) {
+            line += "   " + lobby.hostAddresses[1];
+        }
+        Text(c, UiText::Tr("IP:Port") + "  " + line, -36, height / 2 - 72, 21, 1, 0xC8D2E6FFu);
+        Text(c, UiText::Tr("Copy"), 236, height / 2 - 72, 19, 1, 0x9FC0FFFFu);
+        AddHitEvent(0, height / 2 - 72, 480, 34, -1, kEvCopyAddress);
+    }""",
+            "copy address button",
+        )
+        text = _replace_once(
+            text,
+            """    const bool left = ev & kEvLeft, right = ev & kEvRight, up = ev & kEvUp, down = ev & kEvDown;
+    const bool confirm = ev & kEvConfirm, back = ev & kEvBack;""",
+            """    const bool left = ev & kEvLeft, right = ev & kEvRight, up = ev & kEvUp, down = ev & kEvDown;
+    const bool confirm = ev & kEvConfirm, back = ev & kEvBack;
+    const bool copyAddress = ev & kEvCopyAddress;""",
+            "copy address event flag",
+        )
+        text = _replace_once(
+            text,
+            """    case Screen::Room:
+        if (lobby.phase == Phase::Starting || lobby.phase == Phase::Restarting) {
+            break;
+        }""",
+            """    case Screen::Room:
+        if (lobby.phase == Phase::Starting || lobby.phase == Phase::Restarting) {
+            break;
+        }
+        if (copyAddress && lobby.hostAddresses.size() > 0) {
+            SDL_SetClipboardText(lobby.hostAddresses[0].c_str());
+            RT_LOGF(RT_TAG_RUNTIME, "netplay ui: copied room address %s\\n", lobby.hostAddresses[0].c_str());
+            break;
+        }""",
+            "copy address handler",
+        )
+        text = _replace_once(
+            text,
+            """    if (LobbyTest()) {
+        return;
+    }
+
+    // The game's own setup screens decide when the toggle shows and the LAN steps go away.""",
+            """    if (LobbyTest()) {
+        return;
+    }
+    // After a clean session end, the restarted process returns to the LAN lobby: the host reopens
+    // its room with the same size/save, while a joiner goes back to the room list.
+    {
+        static bool returnChecked = false;
+        if (!returnChecked) {
+            returnChecked = true;
+            bool returnHost = false;
+            int returnPlayers = 2, returnSave = 0;
+            if (NetplayStart::TakeReturnToLobby(returnHost, returnPlayers, returnSave)) {
+                if (returnHost) {
+                    NetplayLobby::Host(static_cast<uint8_t>(returnPlayers), returnSave);
+                    Show(Screen::Room);
+                } else {
+                    NetplayLobby::Browse();
+                    Show(Screen::Rooms);
+                }
+            }
+        }
+    }
+
+    // The game's own setup screens decide when the toggle shows and the LAN steps go away.""",
+            "return-to-lobby UI hook",
+        )
+        _write(ui, text)
+        changed = True
+    if changed:
+        report.append("LAN recovery/UI: return-to-lobby after session end, fallback host UDP port, copy-address button")
+
+
+def patch_ui_clipboard_include(repo: pathlib.Path, report: list[str]) -> None:
+    ui = repo / "runtime/src/netplay/netplay_ui.cpp"
+    text = _read(ui)
+    if "#include <SDL3/SDL_clipboard.h>" not in text:
+        text = _replace_once(
+            text,
+            "#include <SDL3/SDL_keyboard.h>",
+            "#include <SDL3/SDL_clipboard.h>\n#include <SDL3/SDL_keyboard.h>",
+            "clipboard header",
+        )
+        _write(ui, text)
+        report.append("LAN UI: include SDL clipboard header")
+
+
+def patch_mdns(repo: pathlib.Path, report: list[str]) -> None:
+    """Minimal standard mDNS/DNS-SD service (_nsmbw._udp.local) responder and browser."""
+    sock_h = repo / "runtime/src/netplay/net_socket.h"
+    text = _read(sock_h)
+    if "OpenSharedMulticast" not in text:
+        text = _replace_once(
+            text,
+            "    bool Open(uint16_t port);\n    void Close();",
+            "    bool Open(uint16_t port);\n    // Binds a shared multicast listener (SO_REUSEADDR/PORT) for mDNS discovery.\n    bool OpenSharedMulticast(uint16_t port, uint32_t groupIp);\n    void Close();",
+            "multicast open declaration",
+        )
+        _write(sock_h, text)
+
+    sock_cpp = repo / "runtime/src/netplay/net_socket.cpp"
+    text = _read(sock_cpp)
+    if "OpenSharedMulticast" not in text:
+        text = _replace_once(
+            text,
+            """void UdpSocket::Close() {""",
+            """bool UdpSocket::OpenSharedMulticast(uint16_t port, uint32_t groupIp) {
+    Close();
+    if (!EnsureWinsock()) {
+        return false;
+    }
+    const NativeSocket s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == kInvalid) {
+        return false;
+    }
+    const int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+#ifndef _WIN32
+    setsockopt(s, SOL_SOCKET, SO_REUSEPORT, reinterpret_cast<const char*>(&one), sizeof(one));
+#endif
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_port = htons(port);
+    if (::bind(s, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
+        CloseNative(s);
+        return false;
+    }
+#ifdef _WIN32
+    u_long nonBlocking = 1;
+    ioctlsocket(s, FIONBIO, &nonBlocking);
+#else
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+#endif
+    ip_mreq group{};
+    group.imr_multiaddr.s_addr = htonl(groupIp);
+    group.imr_interface.s_addr = htonl(INADDR_ANY);
+    setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&group), sizeof(group));
+    unsigned char ttl = 1;
+    setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&ttl), sizeof(ttl));
+    unsigned char loop = 1;
+    setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char*>(&loop), sizeof(loop));
+    m_socket = static_cast<intptr_t>(s);
+    m_port = port;
+    m_bound = true;
+    return true;
+}
+
+void UdpSocket::Close() {""",
+            "multicast open implementation",
+        )
+        _write(sock_cpp, text)
+
+    lobby = repo / "runtime/src/netplay/netplay_lobby.cpp"
+    text = _read(lobby)
+    if "kMdnsPort" not in text:
+        if "#include <cctype>\n" not in text:
+            text = _replace_once(text, "#include <chrono>\n", "#include <cctype>\n#include <chrono>\n", "cctype include")
+        text = _replace_once(
+            text,
+            """constexpr uint32_t kMagic = 0x4C50574Eu;  // "NWPL\"""",
+            """constexpr uint32_t kMagic = 0x4C50574Eu;  // "NWPL"
+constexpr uint32_t kMdnsIp = (224u << 24) | (0u << 16) | (0u << 8) | 251u;  // 224.0.0.251
+constexpr uint16_t kMdnsPort = 5353;
+constexpr const char* kMdnsService = "_nsmbw._udp.local";""",
+            "mdns constants",
+        )
+        text = _replace_once(
+            text,
+            "    Netplay::UdpSocket socket;\n    std::thread thread;",
+            "    Netplay::UdpSocket socket;\n    Netplay::UdpSocket mdns;\n    std::thread thread;",
+            "mdns socket field",
+        )
+        mdns_code = r'''constexpr const char* kMdnsService = "_nsmbw._udp.local";
+
+void MdnsName(std::vector<uint8_t>& packet, const std::string& dotted) {
+    size_t start = 0;
+    while (start < dotted.size()) {
+        const size_t dot = std::min(dotted.find('.', start), dotted.size());
+        const size_t len = std::min<size_t>(dot - start, 63);
+        packet.push_back(static_cast<uint8_t>(len));
+        packet.insert(packet.end(), dotted.begin() + static_cast<std::ptrdiff_t>(start),
+                      dotted.begin() + static_cast<std::ptrdiff_t>(start + len));
+        if (dot >= dotted.size()) {
+            break;
+        }
+        start = dot + 1;
+        if (len == 0) {
+            break;
+        }
+    }
+    packet.push_back(0);
+}
+
+std::string MdnsHostStem() {
+    std::string out = "nsmbw-";
+    for (const char c : Netplay::DeviceName()) {
+        if (std::isalnum(static_cast<unsigned char>(c)) != 0) {
+            out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        } else if (out.back() != '-') {
+            out.push_back('-');
+        }
+        if (out.size() >= 40) {
+            break;
+        }
+    }
+    while (!out.empty() && out.back() == '-') {
+        out.pop_back();
+    }
+    return out.empty() ? std::string("nsmbw-host") : out;
+}
+
+void MdnsPut16(std::vector<uint8_t>& p, uint16_t v) {
+    p.push_back(static_cast<uint8_t>(v >> 8));
+    p.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+void MdnsPut32(std::vector<uint8_t>& p, uint32_t v) {
+    p.push_back(static_cast<uint8_t>(v >> 24));
+    p.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    p.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    p.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+std::vector<uint8_t> MdnsQueryPacket() {
+    std::vector<uint8_t> p;
+    MdnsPut16(p, 0);          // id
+    MdnsPut16(p, 0);          // standard query
+    MdnsPut16(p, 1);          // QDCOUNT
+    MdnsPut16(p, 0);
+    MdnsPut16(p, 0);
+    MdnsPut16(p, 0);
+    MdnsName(p, kMdnsService);
+    MdnsPut16(p, 12);         // PTR
+    MdnsPut16(p, 1);          // IN
+    return p;
+}
+
+std::vector<uint8_t> MdnsResponsePacket(const State& s) {
+    const std::string stem = MdnsHostStem();
+    const std::string host = stem + ".local";
+    const std::string instance = stem + "." + kMdnsService;
+    const std::vector<uint32_t> ips(s.ownIps.begin(), s.ownIps.begin() + std::min<size_t>(s.ownIps.size(), 4));
+    std::vector<uint8_t> p;
+    MdnsPut16(p, 0);
+    MdnsPut16(p, 0x8400);     // authoritative response
+    MdnsPut16(p, 0);
+    MdnsPut16(p, static_cast<uint16_t>(3 + ips.size()));
+    MdnsPut16(p, 0);
+    MdnsPut16(p, 0);
+    // PTR _nsmbw._udp.local -> instance
+    MdnsName(p, kMdnsService);
+    MdnsPut16(p, 12);
+    MdnsPut16(p, 1);
+    MdnsPut32(p, 120);
+    {
+        std::vector<uint8_t> rdata;
+        MdnsName(rdata, instance);
+        MdnsPut16(p, static_cast<uint16_t>(rdata.size()));
+        p.insert(p.end(), rdata.begin(), rdata.end());
+    }
+    // SRV instance -> host:port
+    MdnsName(p, instance);
+    MdnsPut16(p, 33);
+    MdnsPut16(p, 0x8001);
+    MdnsPut32(p, 120);
+    {
+        std::vector<uint8_t> rdata;
+        MdnsPut16(rdata, 0);
+        MdnsPut16(rdata, 0);
+        MdnsPut16(rdata, s.socket.LocalPort() != 0 ? s.socket.LocalPort() : Netplay::kDefaultPort);
+        MdnsName(rdata, host);
+        MdnsPut16(p, static_cast<uint16_t>(rdata.size()));
+        p.insert(p.end(), rdata.begin(), rdata.end());
+    }
+    // TXT "v=1"
+    MdnsName(p, instance);
+    MdnsPut16(p, 16);
+    MdnsPut16(p, 0x8001);
+    MdnsPut32(p, 120);
+    MdnsPut16(p, 4);
+    p.push_back(3);
+    p.push_back('v');
+    p.push_back('=');
+    p.push_back('1');
+    for (const uint32_t ip : ips) {
+        MdnsName(p, host);
+        MdnsPut16(p, 1);      // A
+        MdnsPut16(p, 0x8001);
+        MdnsPut32(p, 120);
+        MdnsPut16(p, 4);
+        MdnsPut32(p, ip);
+    }
+    return p;
+}
+
+struct MdnsParsed {
+    bool queryService = false;
+    bool sawPtr = false;
+    uint16_t port = 0;
+    std::vector<uint32_t> ips;
+};
+
+std::string MdnsReadName(const uint8_t* d, size_t n, size_t& pos) {
+    std::string name;
+    size_t p = pos;
+    size_t after = pos;
+    bool jumped = false;
+    for (int guard = 0; guard < 64 && p < n; ++guard) {
+        const uint8_t len = d[p];
+        if (len == 0) {
+            if (!jumped) {
+                pos = p + 1;
+            }
+            return name;
+        }
+        if ((len & 0xC0) == 0xC0 && p + 1 < n) {
+            if (!jumped) {
+                after = p + 2;
+            }
+            p = static_cast<size_t>(((len & 0x3F) << 8) | d[p + 1]);
+            jumped = true;
+            continue;
+        }
+        if ((len & 0xC0) != 0 || p + 1 + len > n) {
+            break;
+        }
+        if (!name.empty()) {
+            name.push_back('.');
+        }
+        for (uint8_t i = 0; i < len; ++i) {
+            name.push_back(static_cast<char>(std::tolower(d[p + 1 + i])));
+        }
+        p += 1 + len;
+    }
+    if (jumped) {
+        pos = after;
+    }
+    return name;
+}
+
+MdnsParsed MdnsParse(const uint8_t* d, size_t n) {
+    MdnsParsed out;
+    if (n < 12) {
+        return out;
+    }
+    const bool response = (d[2] & 0x80) != 0;
+    const unsigned qd = (static_cast<unsigned>(d[4]) << 8) | d[5];
+    const unsigned an = (static_cast<unsigned>(d[6]) << 8) | d[7];
+    const unsigned ns = (static_cast<unsigned>(d[8]) << 8) | d[9];
+    const unsigned ar = (static_cast<unsigned>(d[10]) << 8) | d[11];
+    size_t pos = 12;
+    for (unsigned i = 0; i < qd && pos < n; ++i) {
+        const std::string name = MdnsReadName(d, n, pos);
+        if (pos + 4 > n) {
+            return out;
+        }
+        const uint16_t type = static_cast<uint16_t>((d[pos] << 8) | d[pos + 1]);
+        pos += 4;
+        if (!response && type == 12 && name == kMdnsService) {
+            out.queryService = true;
+        }
+    }
+    if (!response) {
+        return out;
+    }
+    for (unsigned i = 0; i < an + ns + ar && pos < n; ++i) {
+        (void)MdnsReadName(d, n, pos);
+        if (pos + 10 > n) {
+            break;
+        }
+        const uint16_t type = static_cast<uint16_t>((d[pos] << 8) | d[pos + 1]);
+        const uint16_t rdlen = static_cast<uint16_t>((d[pos + 8] << 8) | d[pos + 9]);
+        pos += 10;
+        if (pos + rdlen > n) {
+            break;
+        }
+        if (type == 12) {
+            out.sawPtr = true;
+        } else if (type == 33 && rdlen >= 6) {
+            out.port = static_cast<uint16_t>((d[pos + 4] << 8) | d[pos + 5]);
+        } else if (type == 1 && rdlen == 4) {
+            const uint32_t ip = (static_cast<uint32_t>(d[pos]) << 24) | (static_cast<uint32_t>(d[pos + 1]) << 16) |
+                                (static_cast<uint32_t>(d[pos + 2]) << 8) | d[pos + 3];
+            out.ips.push_back(ip);
+        }
+        pos += rdlen;
+    }
+    return out;
+}
+
+void HandleMdnsPacketLocked(State& s, const uint8_t* data, size_t size) {
+    const MdnsParsed parsed = MdnsParse(data, size);
+    if (parsed.queryService) {
+        if (s.roomId != 0 && s.phase == Phase::Hosting && s.mdns.IsOpen() && !TailscaleOnly()) {
+            const auto response = MdnsResponsePacket(s);
+            s.mdns.SendTo(Netplay::Address{kMdnsIp, kMdnsPort}, response.data(), response.size());
+        }
+        return;
+    }
+    if (!parsed.sawPtr || parsed.port == 0 || parsed.ips.empty() || s.roomId != 0) {
+        return;
+    }
+    for (const uint32_t ip : parsed.ips) {
+        if (Netplay::IsTailscaleIp(ip) && false) {
+            continue;
+        }
+        if (std::find(s.ownIps.begin(), s.ownIps.end(), ip) != s.ownIps.end() || ip == 0) {
+            continue;
+        }
+        const Netplay::Address address{ip, parsed.port};
+        if (std::find(s.unicastTargets.begin(), s.unicastTargets.end(), address) == s.unicastTargets.end()) {
+            s.unicastTargets.push_back(address);
+            RT_LOGF(RT_TAG_RUNTIME, "netplay: mDNS found host %s\n", Netplay::ToString(address).c_str());
+        }
+    }
+}
+
+std::filesystem::path HostsFile() {'''
+        # Remove duplicate kMdnsService definition in inserted block (already added as constexpr above):
+        mdns_code = mdns_code.replace('constexpr const char* kMdnsService = "_nsmbw._udp.local";\n\n', '')
+        text = _replace_once(text, "std::filesystem::path HostsFile() {", mdns_code, "mdns helpers")
+
+        # Thread: drain mDNS packets.
+        text = _replace_once(
+            text,
+            """        if (s.roomId != 0) {
+            HostTickLocked(s);
+        } else {
+            MemberTickLocked(s);
+        }""",
+            """        if (s.mdns.IsOpen()) {
+            Netplay::Address mdnsFrom;
+            for (int i = 0; i < 16; ++i) {
+                const int gotMdns = s.mdns.ReceiveFrom(mdnsFrom, buffer.data(), buffer.size(), 0);
+                if (gotMdns <= 0) {
+                    break;
+                }
+                if (!TailscaleOnly()) {
+                    HandleMdnsPacketLocked(s, buffer.data(), static_cast<size_t>(gotMdns));
+                }
+            }
+        }
+        if (s.roomId != 0) {
+            HostTickLocked(s);
+        } else {
+            MemberTickLocked(s);
+        }""",
+            "mdns receive loop",
+        )
+        text = _replace_once(
+            text,
+            """        Send(s, Netplay::Address{Netplay::kDiscoveryMulticastIp, Netplay::kDefaultPort}, kRoomInfo, s.roomId, body);
+    }
+    static Clock::time_point lastState{};""",
+            """        Send(s, Netplay::Address{Netplay::kDiscoveryMulticastIp, Netplay::kDefaultPort}, kRoomInfo, s.roomId, body);
+        if (s.mdns.IsOpen() && !TailscaleOnly()) {
+            const auto response = MdnsResponsePacket(s);
+            s.mdns.SendTo(Netplay::Address{kMdnsIp, kMdnsPort}, response.data(), response.size());
+        }
+    }
+    static Clock::time_point lastState{};""",
+            "mdns host announce",
+        )
+        text = _replace_once(
+            text,
+            """            Send(s, Netplay::Address{Netplay::kDiscoveryMulticastIp, Netplay::kDefaultPort}, kDiscover, 0, shared.data);
+            Send(s, Netplay::Address{0xFFFFFFFFu, Netplay::kDefaultPort}, kDiscover, 0, shared.data);""",
+            """            Send(s, Netplay::Address{Netplay::kDiscoveryMulticastIp, Netplay::kDefaultPort}, kDiscover, 0, shared.data);
+            if (s.mdns.IsOpen() && !TailscaleOnly()) {
+                const auto query = MdnsQueryPacket();
+                s.mdns.SendTo(Netplay::Address{kMdnsIp, kMdnsPort}, query.data(), query.size());
+            }
+            Send(s, Netplay::Address{0xFFFFFFFFu, Netplay::kDefaultPort}, kDiscover, 0, shared.data);""",
+            "mdns browser query",
+        )
+        text = _replace_once(
+            text,
+            """    s.socket.Close();
+    s.stop = false;
+    s.phase = Phase::Off;""",
+            """    s.socket.Close();
+    s.mdns.Close();
+    s.stop = false;
+    s.phase = Phase::Off;""",
+            "mdns close",
+        )
+        text = _replace_once(
+            text,
+            """    NoteOwnAddresses(s);
+    s.unicastTargets.clear();
+    s.phase = Phase::Hosting;""",
+            """    s.mdns.OpenSharedMulticast(kMdnsPort, kMdnsIp);
+    NoteOwnAddresses(s);
+    s.unicastTargets.clear();
+    s.phase = Phase::Hosting;""",
+            "mdns host open",
+        )
+        text = _replace_once(
+            text,
+            """    NoteOwnAddresses(s);
+    s.phase = Phase::Browsing;""",
+            """    s.mdns.OpenSharedMulticast(kMdnsPort, kMdnsIp);
+    NoteOwnAddresses(s);
+    s.phase = Phase::Browsing;""",
+            "mdns browse open",
+        )
+        _write(lobby, text)
+        report.append("LAN discovery: standard mDNS/DNS-SD responder and browser for _nsmbw._udp.local")

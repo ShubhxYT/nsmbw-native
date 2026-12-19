@@ -167,9 +167,11 @@ applies them idempotently and reports each one, so reruns are safe:
 11. **Title-screen logo.** The title screen uses `macos/title-logo.png`.
 12. **Desktop LAN stability.** Room starts wait for an explicit acknowledgement and retransmit it,
     cancelled starts recover cleanly, save transfer shows progress with adaptive timeouts, joining
-    tries the host's other advertised addresses and multicast is a discovery fallback, the auto
-    input delay adapts live to stalls/jitter, leaving ends the session cleanly for everyone, and a
-    desync freezes with a diagnostic modal instead of continuing silently. See
+    tries the host's other advertised addresses, discovery has multicast and standard mDNS/DNS-SD
+    (`_nsmbw._udp.local`) fallbacks beside broadcast/Tailscale, hosts fall back to the next UDP port
+    through 52134 if 52130 is busy, the room address has a tap-to-copy action, the auto input delay
+    adapts live to stalls/jitter, leaving ends the session cleanly and returns to the LAN lobby, and
+    a desync freezes with a diagnostic modal instead of continuing silently. See
     [how-it-works.md](docs/how-it-works.md#network-play).
 
 The iOS build adds `patches/ios-port.patch` on top: an iOS platform branch, a launch-time guest

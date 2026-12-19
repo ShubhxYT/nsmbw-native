@@ -91,12 +91,14 @@ Every device switches at the same announced frame, filling an increase with the 
 dropping already-buffered samples on a decrease, so no sent input is overwritten. A manual value in
 F10 › LAN pins a fixed delay instead.
 
-Scope of the current recovery/discovery model: an ended or desynced session is not rejoined in place
-(no state snapshot/rollback); the modal ends it cleanly, keeps the host's session save, and the room
-can be recreated. Discovery uses UDP broadcast, an IPv4 multicast fallback, remembered devices and
-each desktop's Tailscale peer list; the LAN UDP port stays fixed at 52130 and a conflict is reported
-instead of silently picking another port. The room screen shows the host's `IP:Port` for direct
-connection; no clipboard button is needed for joining.
+Recovery and discovery details: an ended or desynced session is not mid-frame rejoined (no state
+snapshot/rollback); the modal ends it cleanly, keeps the host's session save, restarts, and the
+restarted process returns to the LAN lobby — the host reopens a room with the same size/save and a
+joiner goes back to the room list. Discovery uses UDP broadcast, an IPv4 multicast fallback, a
+standard mDNS/DNS-SD responder and browser (`_nsmbw._udp.local`), remembered devices and each
+desktop's Tailscale peer list. If UDP 52130 is busy, the host tries the next ports up to 52134 and
+reports that fallback in its room address; direct connection already supports an explicit port. The
+room screen shows the host's `IP:Port` with a tap-to-copy action for the address.
 
 ## The iOS build
 
