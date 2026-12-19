@@ -45,7 +45,7 @@ Windows. Upstream calls it WiiCompiled; the output binary keeps that name.
 | Title logo | The title-screen logo is replaced with `macos/title-logo.png`. |
 | Boot screens | The two boot information screens auto-advance to the title. |
 | Keyboard player | The built-in keyboard takes the first free player slot as a normal Wii Remote, and prompts follow player 1's device only. |
-| Keyboard defaults | A/D move, Space/W jump, S down, arrow keys tilt, Left Shift run, Left Alt shake. |
+| Keyboard defaults | W/A/S/D move, Space jump, Left/Right Arrows or Q/E tilt, Left Shift run, Left Alt or F shake. |
 | Button labels | PlayStation / Xbox / Nintendo naming, selected in F10, saved as `[controller] button_layout`. |
 | LAN beta label | Rooms can fail to start; the player is told before joining one. |
 | Input buffer | Lockstep can only run as fast as the slowest input, so the buffer must cover the real ping and jitter. It was half the round trip plus a fixed 12 ms, rounded down, capped at 8 frames — too small for anything past a LAN, which shows up as a hitch followed by frames skipping to catch up. |

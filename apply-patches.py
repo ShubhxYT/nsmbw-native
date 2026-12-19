@@ -883,7 +883,7 @@ void LoadOnce() {"""
 
 
 def patch_keyboard_defaults(repo: pathlib.Path, report: list[str]) -> None:
-    """Use the requested keyboard layout: A/D move, Space/W jump, S down, arrows tilt, LShift run, LAlt shake."""
+    """Use the requested keyboard layout: W/A/S/D move, Space jump, arrows+Q/E tilt, LShift run, LAlt/F shake."""
     path = repo / "runtime/src/keybinds.cpp"
     text = read(path)
     old = """        {"up", "Up", {SDL_SCANCODE_UP}},
@@ -896,22 +896,35 @@ def patch_keyboard_defaults(repo: pathlib.Path, report: list[str]) -> None:
         {"shake", "Shake (Spin)", {SDL_SCANCODE_C, SDL_SCANCODE_LCTRL}},
         {"tilt_left", "Tilt Left", {SDL_SCANCODE_Q}},
         {"tilt_right", "Tilt Right", {SDL_SCANCODE_E}},"""
-    new = """        {"up", "Up", {SDL_SCANCODE_UP}},
+    previous = """        {"up", "Up", {SDL_SCANCODE_W}},
         {"down", "Down", {SDL_SCANCODE_S}},
         {"left", "Left", {SDL_SCANCODE_A}},
         {"right", "Right", {SDL_SCANCODE_D}},
-        {"jump", "Jump (2)", {SDL_SCANCODE_SPACE, SDL_SCANCODE_W}},
+        {"jump", "Jump (2)", {SDL_SCANCODE_SPACE}},
         {"run", "Run / Fire (1)", {SDL_SCANCODE_LSHIFT}},
         {"a", "A", {SDL_SCANCODE_B}},
         {"shake", "Shake (Spin)", {SDL_SCANCODE_LALT}},
         {"tilt_left", "Tilt Left", {SDL_SCANCODE_LEFT}},
         {"tilt_right", "Tilt Right", {SDL_SCANCODE_RIGHT}},"""
+    new = """        {"up", "Up", {SDL_SCANCODE_W}},
+        {"down", "Down", {SDL_SCANCODE_S}},
+        {"left", "Left", {SDL_SCANCODE_A}},
+        {"right", "Right", {SDL_SCANCODE_D}},
+        {"jump", "Jump (2)", {SDL_SCANCODE_SPACE}},
+        {"run", "Run / Fire (1)", {SDL_SCANCODE_LSHIFT}},
+        {"a", "A", {SDL_SCANCODE_B}},
+        {"shake", "Shake (Spin)", {SDL_SCANCODE_LALT, SDL_SCANCODE_F}},
+        {"tilt_left", "Tilt Left", {SDL_SCANCODE_LEFT, SDL_SCANCODE_Q}},
+        {"tilt_right", "Tilt Right", {SDL_SCANCODE_RIGHT, SDL_SCANCODE_E}},"""
     if new in text:
         report.append("custom keyboard defaults already applied")
         return
-    text = _replace_once(text, old, new, "keyboard defaults")
+    if previous in text:
+        text = _replace_once(text, previous, new, "keyboard defaults")
+    else:
+        text = _replace_once(text, old, new, "keyboard defaults")
     write(path, text)
-    report.append("keyboard defaults: A/D move, Space/W jump, S down, arrows tilt, LShift run, LAlt shake")
+    report.append("keyboard defaults: W/A/S/D move, Space jump, arrows+Q/E tilt, LShift run, LAlt/F shake")
 
 
 def patch_skip_boot_screens(repo: pathlib.Path, report: list[str]) -> None:
