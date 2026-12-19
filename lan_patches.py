@@ -1372,6 +1372,7 @@ def patch_lan_stability(repo: pathlib.Path, report: list[str]) -> None:
     patch_remaining_recovery_ui(repo, report)
     patch_ui_clipboard_include(repo, report)
     patch_mdns(repo, report)
+    patch_posix_ios_guard(repo, report)
 
 
 def patch_lobby_cancel(repo: pathlib.Path, report: list[str]) -> None:
@@ -2618,3 +2619,23 @@ std::filesystem::path HostsFile() {'''
         )
         _write(lobby, text)
         report.append("LAN discovery: standard mDNS/DNS-SD responder and browser for _nsmbw._udp.local")
+
+
+def patch_posix_ios_guard(repo: pathlib.Path, report: list[str]) -> None:
+    """Keep the POSIX Tailscale CLI helper off iOS (no subprocess spawning in the sandbox)."""
+    lobby = repo / "runtime/src/netplay/netplay_lobby.cpp"
+    text = _read(lobby)
+    old_cond = "#elif defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))"
+    new_cond = "#elif (defined(__APPLE__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)) || (defined(__linux__) && !defined(__ANDROID__))"
+    changed = False
+    if old_cond in text:
+        text = _replace_once(text, old_cond, new_cond, "exclude iOS from POSIX tailscale CLI")
+        changed = True
+    if new_cond in text and "#include <TargetConditionals.h>" not in text:
+        marker = "#if defined(_WIN32)\n#ifndef WIN32_LEAN_AND_MEAN"
+        insert = "#if defined(__APPLE__)\n#include <TargetConditionals.h>\n#endif\n\n#if defined(_WIN32)\n#ifndef WIN32_LEAN_AND_MEAN"
+        text = _replace_once(text, marker, insert, "TargetConditionals include")
+        changed = True
+    if changed:
+        _write(lobby, text)
+        report.append("LAN discovery: iOS excluded from POSIX Tailscale subprocess helper")
