@@ -1368,6 +1368,7 @@ def patch_lan_stability(repo: pathlib.Path, report: list[str]) -> None:
     patch_lobby_diagnostics(repo, report)
     patch_adaptive_plan_and_headers(repo, report)
     patch_tailscale_posix(repo, report)
+    patch_lobby_test_players(repo, report)
 
 
 def patch_lobby_cancel(repo: pathlib.Path, report: list[str]) -> None:
@@ -1862,3 +1863,81 @@ std::vector<std::string> TailscalePeers() {
     text = _replace_once(text, old, new, "POSIX Tailscale peer enumeration")
     _write(lobby, text)
     report.append("LAN discovery: macOS/Linux enumerate Tailscale peers via tailscale status")
+
+
+def patch_lobby_test_players(repo: pathlib.Path, report: list[str]) -> None:
+    """Let the headless lobby test driver open 3- and 4-player rooms: NSMBW_LOBBY_TEST=host:3/4."""
+    ui = repo / "runtime/src/netplay/netplay_ui.cpp"
+    text = _read(ui)
+    if "NSMBW_LOBBY_TEST=host:3" in text:
+        return
+    text = _replace_once(
+        text,
+        """// NSMBW_LOBBY_TEST (Android: debug.nsmbw.lobbytest) drives the lobby without the menus, to test
+// rooms between devices: "host" opens a room for 2 and starts it once someone joins, "join" joins
+// the first room it finds. The session then starts as it does from the menus.
+bool LobbyTest() {
+    static const std::string mode = [] {
+        const char* value = std::getenv("NSMBW_LOBBY_TEST");
+        return value != nullptr ? std::string(value) : std::string();
+    }();
+    if (mode != "host" && mode != "join") {
+        return false;
+    }
+    static bool begun = false;
+    if (!begun) {
+        begun = true;
+        RT_LOGF(RT_TAG_RUNTIME, "netplay test: %s\\n", mode.c_str());
+        if (mode == "host") {
+            NetplayLobby::Host(2, 0);
+        } else {
+            NetplayLobby::Browse();
+        }
+        return true;
+    }
+    const NetplayLobby::Snapshot lobby = NetplayLobby::Get();
+    if (mode == "host" && lobby.phase == Phase::Hosting && lobby.members.size() >= 2) {
+        NetplayLobby::Start();
+    }
+    if (mode == "join" && lobby.phase == Phase::Browsing && !lobby.rooms.empty()) {""",
+        """// NSMBW_LOBBY_TEST (Android: debug.nsmbw.lobbytest) drives the lobby without the menus, to test
+// rooms between devices: "host" opens a room for 2 and starts it once someone joins, "host:3" /
+// "host:4" open a 3- or 4-player room, "join" joins the first room it finds. The session then starts
+// as it does from the menus.
+bool LobbyTest() {
+    static const std::string mode = [] {
+        const char* value = std::getenv("NSMBW_LOBBY_TEST");
+        return value != nullptr ? std::string(value) : std::string();
+    }();
+    static const bool hostMode = mode == "host" || mode.rfind("host:", 0) == 0;
+    static const int roomPlayers = [] {
+        if (mode.rfind("host:", 0) == 0) {
+            const int n = std::atoi(mode.c_str() + 5);
+            return std::clamp(n, 2, 4);
+        }
+        return 2;
+    }();
+    if (!hostMode && mode != "join") {
+        return false;
+    }
+    static bool begun = false;
+    if (!begun) {
+        begun = true;
+        RT_LOGF(RT_TAG_RUNTIME, "netplay test: %s\\n", mode.c_str());
+        if (hostMode) {
+            NetplayLobby::Host(static_cast<uint8_t>(roomPlayers), 0);
+        } else {
+            NetplayLobby::Browse();
+        }
+        return true;
+    }
+    const NetplayLobby::Snapshot lobby = NetplayLobby::Get();
+    if (hostMode && lobby.phase == Phase::Hosting &&
+        lobby.members.size() >= static_cast<size_t>(roomPlayers)) {
+        NetplayLobby::Start();
+    }
+    if (mode == "join" && lobby.phase == Phase::Browsing && !lobby.rooms.empty()) {""",
+        "lobby test player count",
+    )
+    _write(ui, text)
+    report.append("LAN test driver: NSMBW_LOBBY_TEST=host:3/4 opens 3- and 4-player rooms")
