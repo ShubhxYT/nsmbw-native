@@ -234,6 +234,36 @@ Host was killed with `SIGKILL` mid-session. The client logged:
 The existing session UI sees `lostSlot = 0` and shows the lost-connection modal; OK ends/restarts
 the session cleanly. Client fatal/error lines: 0.
 
+### Mac host ↔ Ubuntu Linux client over Tailscale
+
+Applied `host_authority.py` to the Ubuntu test checkout (Linux x86-64) and built it with the existing
+`native-build`; the build succeeded. Mac arm64 host and Ubuntu x86-64 client were launched with
+isolated NANDs holding the same save over Tailscale (`100.96.144.117:53151`); the Ubuntu client ran
+under Xvfb/Lavapipe at 0.5× resolution so software rendering was the client bottleneck.
+
+```text
+mac host:   hasr-live: host keyframe frame=1 bytes=159383552 digest=86b2cdcf32f500b2
+                        compressed=1492991; clients ready 1/1
+ubuntu:     hasr-live: client connected to TCP 100.96.144.117:53151
+ubuntu:     hasr-live: client keyframe received raw=159383552 compressed=1492991
+ubuntu:     hasr-live: client frame=120 ... queued=93 digest=OK
+ubuntu:     hasr-live: client requested keyframe resync (digest mismatch)
+mac host:   hasr-live: host got keyframe resync request
+mac host:   hasr-live: host resync keyframe frame=296 clients=1 raw=152.0MiB zstd=16.4MiB compress=77.16ms
+ubuntu:     hasr-live: client resync keyframe applied frame=296 ... digest=OK
+ubuntu:     hasr-live: client frame=360 ... digest=OK resync=1
+ubuntu:     hasr-live: client frame=480 ... digest=OK resync=1
+ubuntu:     hasr-live: client frame=600 ... digest=OK resync=1
+ubuntu:     hasr-live: client frame=720 ... digest=OK resync=1
+mac host:   hasr-live: host dropped 1 slow state client(s) (delivered=0)
+```
+
+This verified cross-platform compilation (Linux x86-64), TCP state + UDP input networking over
+Tailscale, automatic resync across Mac arm64 ↔ Ubuntu x86-64 (subsequent digest checks all OK), and
+the slow-client drop policy. The software-rendered Ubuntu client could not sustain 60 fps under Xvfb
+(queue grew to 262 frames by frame 720), so the host dropped it at the 600-frame sender-queue bound
+around frame 1080; a hardware-rendered client is needed for a full-length cross-device soak test.
+
 ## Original feasibility POC (still on branch)
 
 Before writing the live mode, the branch carried a measurement-only POC that answered whether
@@ -312,10 +342,12 @@ not emulator rewind. `DetHash` only hashes/dumps memory for diagnostics.
 - **Host-disconnect UX:** implemented through the existing `NetplaySession` lost-host status/modal
   (`NotifyStateConnectionLost()`); the client logs the lost host and does not hang waiting for
   deltas. Automatic reconnection to the same host game is still part of late-join/reconnect work.
-- **Performance on phones/Tailscale:** measurements are local Apple-silicon loopback. Host scans
-  152 MiB per retrace (~3.7 ms), compresses delta ~0.3 ms, sends TCP sender-thread queue; client
-  applies ~0.02 ms but hashes 152 MiB every 60 frames (~8.7 ms). Real Wi-Fi/Tailscale/iOS/Windows
-  behavior and dirty-page optimization remain unmeasured.
+- **Performance on phones/Tailscale:** loopback measurements are on Apple silicon; a Mac↔Ubuntu
+  Tailscale check verified compilation, networking and resync, but the Ubuntu Xvfb/Lavapipe client
+  was software-render-bound and therefore dropped as a slow client. Host scans 152 MiB per retrace
+  (~3.7 ms), compresses delta ~0.3 ms, sends TCP sender-thread queue; client applies ~0.02 ms but
+  hashes 152 MiB every 60 frames (~8.7 ms). Real hardware-rendered Wi-Fi/iOS/Windows behavior and
+  dirty-page optimization remain unmeasured.
 - **Keyframe transfer:** keyframe/resync packets are compressed in memory in the host game thread
   (initial keyframe ~1.4 MiB at boot; stage resync keyframe ~16.7 MiB, ~86 ms compression) and sent
   via the per-client sender thread; chunked streaming/background keyframe compression is future
