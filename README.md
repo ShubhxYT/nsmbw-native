@@ -15,7 +15,7 @@ This is a build kit, not a game. It contains no game code, no assets, no keys an
 | **iPad / iPhone** | ✅ tested — iPad Pro M4, iPadOS 26, unsigned IPA via LiveContainer |
 | **Nintendo Switch Lite** | v1.1 native build at 1×. The hardware capture averaged 55.9 FPS in one course and 38.2 FPS in the water level, with sustained stretches near 30 FPS. [Build guide and results](docs/REBUILD.md#v11-switch-lite-release) |
 | **Game version** | USA, `SMNE01`, revision 1 |
-| **LAN play** | ⚠️ beta (desktop only) |
+| **LAN play** | ⚠️ beta — desktop, plus iOS via manual relaunch ([details](docs/ios.md#lan-play-on-ios-manual-relaunch)) |
 | **Known issue** | ⚠️ world-map crash after a course — [details](docs/known-issues.md) |
 | **iOS gyro** | ⚠️ controller motion does not reach the app; L1/R1 tilt instead — [details](docs/ios.md#known-gaps) |
 
@@ -131,10 +131,14 @@ See the [Switch rebuild guide](docs/REBUILD.md#standalone-nsp-builder) for detai
   layout: right A, bottom B, top X, left Y). Mappings persist per device. Four pads work.
 - **On iPad the remote's tilt is on L1/R1** (hold to roll left/right): the controller's own gyro is
   not delivered to apps on current iPadOS. See [docs/ios.md](docs/ios.md#known-gaps).
-- **LAN play is beta** and desktop only. Rooms are found on your Wi-Fi automatically; Tailscale works
-  for remote players and needs no port forwarding. A session shows `N ms  delay N` at the top of the
-  screen: the round trip and the input delay in force. If a remote session hitches and then skips
-  ahead, raise **F10 › LAN › Input delay**; if everything feels late, lower it.
+- **LAN play is beta** on desktop and iOS (manual relaunch). Rooms are found on your Wi-Fi
+  automatically, with mDNS/multicast fallbacks and Tailscale for remote players; no port forwarding
+  needed. On iOS, starting a room writes the session and shows **“Room started. Close and reopen this
+  app to join.”** — tap OK, reopen the app within 10 minutes, and keep it in the foreground. If room
+  discovery is restricted, use **Join › Direct Connection** with the host’s `IP:Port`; see
+  [docs/ios.md](docs/ios.md#lan-play-on-ios-manual-relaunch). A session shows `N ms  delay N` at the
+  top of the screen: the round trip and input delay in force. Auto input delay adapts live to
+  stalls/jitter; a manual **F10 › LAN › Input delay** value pins a fixed delay instead.
 - Saves: `~/Library/Application Support/WiiCompiled/NAND` (macOS),
   `%USERPROFILE%\Documents\MarioWiiSaveData\NAND` (Windows), and on iOS
   `Documents/WiiCompiled/NAND` inside the app's container.
@@ -176,6 +180,9 @@ applies them idempotently and reports each one, so reruns are safe:
     adapts live to stalls/jitter, leaving ends the session cleanly and returns to the LAN lobby, and
     a desync freezes with a diagnostic modal instead of continuing silently. See
     [how-it-works.md](docs/how-it-works.md#network-play).
+13. **iOS LAN manual relaunch.** iOS cannot `execv` itself, so starting a room writes the session
+    files and asks the player to close and reopen the app; adds local-network/Bonjour usage
+    declarations, a longer pending-session lifetime and a 60-second initial join grace.
 
 The iOS build adds `patches/ios-port.patch` on top: an iOS platform branch, a launch-time guest
 memory base, a temp-file backing for guest RAM, the `UIApplicationMain` entry through SDL, in-bundle
