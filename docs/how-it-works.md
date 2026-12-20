@@ -41,7 +41,7 @@ Windows. Upstream calls it WiiCompiled; the output binary keeps that name.
 | BCA check | The game polls the disc's burst-cutting area (a lead-in area no host extraction carries) and spins on a DI interrupt that never comes. Answered natively as "no BCA". |
 | macOS netplay restart | Upstream relaunches the process to enter a LAN session, but only has Windows/Android/Linux branches — on macOS it fell through to `_Exit(0)`, killing every session. |
 | Guest RAM temp | The unlinked guest-memory backing file prefers the session's `TMPDIR` over a hard-coded `/tmp`. |
-| Tutorial art | The shake and tilt tutorial bubbles show keyed controller frames (`macos/controller-shake/`, `macos/controller-tilt/`) instead of the Wii Remote pictures; Aurora's texture-override table grows from 8 to 32 slots to hold them. |
+| Tutorial art | The shake and tilt tutorial bubbles show keyed controller frames (`macos/controller-shake/`, `macos/controller-tilt/`) for controller prompts and keyed keyboard-key frames (`macos/keyboard-shake/`, `macos/keyboard-tilt/`) for keyboard prompts instead of the Wii Remote pictures; Aurora's texture-override table grows from 8 to 32 slots to hold them. |
 | Title logo | The title-screen logo is replaced with `macos/title-logo.png` on macOS and `ios/title-logo.png` on iOS. |
 | Boot screens | The two boot information screens auto-advance to the title. |
 | Keyboard player | The built-in keyboard takes the first free player slot as a normal Wii Remote, and prompts follow player 1's device only. |

@@ -168,8 +168,10 @@ applies them idempotently and reports each one, so reruns are safe:
 8. **Keyboard defaults.** W/A/S/D move, Space jumps, Left/Right Arrows or Q/E tilt, Left Shift
    runs and Left Alt or F shakes. Bindings can still be changed in F10.
 9. **Boot tutorial auto-skip.** The two boot information screens advance straight to the title.
-10. **Controller tutorial art.** The shake and tilt tutorial speech bubbles show keyed controller
-    frames from `macos/controller-shake/` and `macos/controller-tilt/` instead of Wii Remote art.
+10. **Controller and keyboard tutorial art.** The shake and tilt tutorial speech bubbles show keyed
+    controller frames from `macos/controller-shake/` and `macos/controller-tilt/` for controller
+    prompts, and keyed keyboard-key frames from `macos/keyboard-shake/` and `macos/keyboard-tilt/`
+    for keyboard prompts, instead of Wii Remote art.
 11. **Title-screen logo.** The title screen uses `macos/title-logo.png` on macOS and
     `ios/title-logo.png` on iOS.
 12. **Desktop LAN stability.** Room starts wait for an explicit acknowledgement and retransmit it,
