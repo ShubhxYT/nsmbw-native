@@ -50,6 +50,7 @@ Windows. Upstream calls it WiiCompiled; the output binary keeps that name.
 | LAN beta label | Rooms can fail to start; the player is told before joining one. |
 | Input buffer | Lockstep can only run as fast as the slowest input, so the buffer must cover the real ping and jitter. It was half the round trip plus a fixed 12 ms, rounded down, capped at 8 frames — too small for anything past a LAN, which shows up as a hitch followed by frames skipping to catch up. |
 | Latency readout | A session shows `N ms  delay N` at the top of the screen — the worst round trip to each peer and the input delay in force — so the buffer can be tuned against the link. |
+| LAN stability | Reliable start acknowledgement/cancellation, fallback host addresses and multicast discovery, save-transfer progress/timeouts, live adaptive input delay, clean leave/end handling and a paused desync diagnostic for desktop LAN sessions (`lan_patches.py`). |
 
 **4. The packaging.** On macOS the app is self-contained: the binary and its runtime assets
 (`dsp_coef.bin`, pipeline cache, `cacert.pem`, bootstrap NAND seeds) live in `Contents/MacOS/bin`,
@@ -67,18 +68,37 @@ warning that names it as the first suspect for later misbehaviour.
 
 ## Network play
 
-Rooms are discovered by UDP broadcast on port 52130 (and by asking devices in `tailscale status`).
+Rooms are discovered by UDP broadcast on port 52130, with multicast as a fallback, and by asking
+devices in `tailscale status` and the remembered-device list. Joining tries the host's other
+advertised addresses if the first is silent. Starting a room sends the host's save in chunks with
+progress and checksum verification; every player must acknowledge the start, and a missing
+acknowledgement is retransmitted until it arrives (a cancelled or failed start returns the room to
+the lobby instead of hanging).
+
 A session copies the host's save into a per-session NAND, restarts both programs into it and runs them
 in lockstep with an input delay. On exit the host's session save is copied back over its own save; a
 host that was killed has it recovered at next launch. Joiners keep no save — the host's world is the
-session.
+session. Leaving sends a goodbye that ends the session cleanly for the other players, and if a device
+disappears or the memory hashes disagree, the frame pauses and a modal reports the player/frame rather
+than continuing out of sync.
 
 Because it is lockstep, latency is a buffer, not a prediction: every device must hold each frame until
-every player's input for it has arrived. The buffer is sized when the room starts from the worst
-measured round trip and its spread, plus one extra one-way trip in three and four player sessions
-(the host relays a client's input on to the others). Too small and the frame waits, everyone freezes
-for a moment, and then the frames that were already waiting run back to back — that burst is the
-"skipping to catch up" players notice. It can be set by hand in F10 › LAN.
+every player's input for it has arrived. The automatic buffer starts from the worst measured round
+trip and its spread, plus one extra one-way trip in three and four player sessions (the host relays a
+client's input on to the others). During play the host also watches stalls/jitter reported by every
+device: it raises the delay quickly when a frame waits, and lowers it slowly once the link is stable.
+Every device switches at the same announced frame, filling an increase with the last held input and
+dropping already-buffered samples on a decrease, so no sent input is overwritten. A manual value in
+F10 › LAN pins a fixed delay instead.
+
+Recovery and discovery details: an ended or desynced session is not mid-frame rejoined (no state
+snapshot/rollback); the modal ends it cleanly, keeps the host's session save, restarts, and the
+restarted process returns to the LAN lobby — the host reopens a room with the same size/save and a
+joiner goes back to the room list. Discovery uses UDP broadcast, an IPv4 multicast fallback, a
+standard mDNS/DNS-SD responder and browser (`_nsmbw._udp.local`), remembered devices and each
+desktop's Tailscale peer list. If UDP 52130 is busy, the host tries the next ports up to 52134 and
+reports that fallback in its room address; direct connection already supports an explicit port. The
+room screen shows the host's `IP:Port` with a tap-to-copy action for the address.
 
 ## The iOS build
 
