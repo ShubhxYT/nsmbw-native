@@ -1372,6 +1372,7 @@ def patch_lan_stability(repo: pathlib.Path, report: list[str]) -> None:
     patch_remaining_recovery_ui(repo, report)
     patch_ui_clipboard_include(repo, report)
     patch_mdns(repo, report)
+    patch_input_delay_slider(repo, report)
     patch_posix_ios_guard(repo, report)
     patch_ios_manual_relaunch(repo, report)
 
@@ -2822,3 +2823,34 @@ bool RestartProcess() {""",
         _write(start, text)
 
     report.append("LAN iOS: manual relaunch session files/message and longer initial join grace")
+
+
+def patch_input_delay_slider(repo: pathlib.Path, report: list[str]) -> None:
+    """Fix the LAN input-delay slider refusing to leave auto: save on change, not only on release."""
+    overlay = repo / "runtime/src/settings_overlay.cpp"
+    text = _read(overlay)
+    if "ImGui::SliderInt(\"Input delay\", &delay, 0, 20, delay == 0 ? \"auto\" : \"%d frames\",\n" in text:
+        return
+    old = """    int delay = RuntimeConfigFile::NetplayInputDelay();
+    ImGui::SetNextItemWidth(180.0f);
+    ImGui::SliderInt("Input delay", &delay, 0, 20, delay == 0 ? "auto" : "%d frames");
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        RuntimeConfigFile::SetNetplayInputDelay(delay);
+    }"""
+    new = """    int delay = RuntimeConfigFile::NetplayInputDelay();
+    ImGui::SetNextItemWidth(180.0f);
+    if (ImGui::SliderInt("Input delay", &delay, 0, 20, delay == 0 ? "auto" : "%d frames",
+                         ImGuiSliderFlags_AlwaysClamp)) {
+        RuntimeConfigFile::SetNetplayInputDelay(delay);
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("-##input_delay")) {
+        RuntimeConfigFile::SetNetplayInputDelay(std::max(0, delay - 1));
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("+##input_delay")) {
+        RuntimeConfigFile::SetNetplayInputDelay(std::min(20, delay + 1));
+    }"""
+    text = _replace_once(text, old, new, "input delay slider change handling")
+    _write(overlay, text)
+    report.append("LAN settings: input-delay slider saves live and has -/+ step buttons")
