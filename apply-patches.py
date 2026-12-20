@@ -35,6 +35,7 @@ import sys
 import zlib
 
 from lan_patches import patch_lan_stability
+from crash_patches import patch_world_map_crash
 
 
 def read(path: pathlib.Path) -> str:
@@ -1466,6 +1467,7 @@ def main() -> None:
     patch_netplay_latency(repo, report)
     patch_ping_hud(repo, report)
     patch_lan_stability(repo, report)
+    patch_world_map_crash(repo, report)
     if disc is not None:
         patch_variant_hash(repo, disc, report)
     for line in report:

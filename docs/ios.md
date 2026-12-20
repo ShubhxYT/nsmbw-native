@@ -182,5 +182,5 @@ platforms and the other motion spots that need a roll.
 
 ### A world-map crash
 
-See [known-issues.md](known-issues.md): leaving a course for the world map can stop the game. It is
-deterministic, unrelated to networking, and open.
+See [known-issues.md](known-issues.md): leaving a course for the world map via Pause › Exit Course was
+fixed by restoring the game's original cleared-course gating. Rebuild the iOS app after pulling this fix.

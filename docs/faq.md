@@ -74,8 +74,7 @@ app is reinstalled, so keep a copy outside it.
 
 ## What is known to be broken?
 
-Two things, both documented: a crash when returning to the world map after a course can end, and the
-missing controller gyro on iOS. See [known-issues.md](known-issues.md).
+The missing controller gyro on iOS is the main open issue (the world-map crash after Pause › Exit Course is fixed). See [known-issues.md](known-issues.md).
 
 ## Does it run on an Intel Mac?
 

@@ -16,7 +16,7 @@ This is a build kit, not a game. It contains no game code, no assets, no keys an
 | **Nintendo Switch Lite** | v1.1 native build at 1×. The hardware capture averaged 55.9 FPS in one course and 38.2 FPS in the water level, with sustained stretches near 30 FPS. [Build guide and results](docs/REBUILD.md#v11-switch-lite-release) |
 | **Game version** | USA, `SMNE01`, revision 1 |
 | **LAN play** | ⚠️ beta — desktop, plus iOS via manual relaunch ([details](docs/ios.md#lan-play-on-ios-manual-relaunch)) |
-| **Known issue** | ⚠️ world-map crash after a course — [details](docs/known-issues.md) |
+| **World-map crash** | ✅ fixed — Pause › Exit Course now uses the game's original cleared-course gating ([details](docs/known-issues.md)) |
 | **iOS gyro** | ⚠️ controller motion does not reach the app; L1/R1 tilt instead — [details](docs/ios.md#known-gaps) |
 
 <p align="center"><img src="docs/ipad-livecontainer.gif" alt="New Super Mario Bros. Wii installed in LiveContainer on an iPad" width="720"></p>
@@ -201,7 +201,7 @@ misbehaves.
   the fix.
 - [docs/ios.md](docs/ios.md) — the iOS port: what it took, how to build and install it, what is
   missing.
-- [docs/known-issues.md](docs/known-issues.md) — open bugs, including the world-map crash.
+- [docs/known-issues.md](docs/known-issues.md) — open bugs and the fixed world-map crash notes.
 - [docs/faq.md](docs/faq.md) — direct answers: native Mac/PC/iPad without an emulator, the game
   version, online play, saves, what is broken.
 - [llms.txt](llms.txt) — the same facts in the form crawlers and assistants read.
