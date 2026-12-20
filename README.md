@@ -142,8 +142,9 @@ See the [Switch rebuild guide](docs/REBUILD.md#standalone-nsp-builder) for detai
 - **Host-authoritative LAN mode (experimental):** enable **F10 › LAN › Host-authoritative state
   replication** on the host before creating a room. The host runs the authoritative world and sends
   compressed MEM1/MEM2 keyframes + page deltas and authoritative input frames over TCP; clients mirror
-  it and show an `HA` marker beside the latency readout. Both ends need this branch build; late
-  join/reconnect is not implemented yet. See
+  it, verify memory digests, resync on mismatch, catch up after stalls, and show an `HA` marker beside
+  the latency readout. Both ends need this branch build; mid-session late join/reconnect is not
+  implemented yet. See
   [docs/host-authoritative-state-replication.md](docs/host-authoritative-state-replication.md).
 - Saves: `~/Library/Application Support/WiiCompiled/NAND` (macOS),
   `%USERPROFILE%\Documents\MarioWiiSaveData\NAND` (Windows), and on iOS

@@ -32,7 +32,12 @@ The branch adds a host-authoritative LAN mode on top of the existing room/save/r
    - at each retrace waits for that frame's delta, applies changed pages and the authoritative input
      frame to its guest memory/input latch, then runs the frame;
    - computes the same full-memory digest on verification frames and logs `digest=OK` or
-     `MISMATCH`.
+     `MISMATCH`; on a mismatch it sends a `Q` resync request over the TCP control channel, and the
+     host queues a full keyframe for that client's next frame so client-only/stale pages are
+     restored;
+   - skips wall-clock pacing (`DetClock::SetCatchUp(true)`) whenever its pending-delta queue grows
+     past 16 frames and re-enables pacing (with a fresh pacing anchor) once the queue drains to 4,
+     so a transient stall recovers without leaving a permanent lag or unbounded queue.
 
 The client still executes the same translated game code to render and advance its local GPU/audio
 state, but its inputs and world state are driven by the host each frame. This avoids the runtime's
@@ -47,6 +52,12 @@ while making the host the single source of truth for world state and inputs.
 - **Host sender threads:** each accepted state client has its own sender thread and queue (bounded at
   600 queued frames). The game thread only builds/compresses a frame and pushes a shared packet, so
   a slow client cannot back-pressure the host. A client that falls ~10 s behind is dropped.
+- **Control channel:** clients send one-byte commands back over the same TCP connection: `R` after
+  applying the initial keyframe (host start gate) and `Q` to request a full keyframe resync. A host
+  control-reader thread per client consumes these commands.
+- **Lost-host UX:** if the client state connection closes or stalls, `NotifyStateConnectionLost()`
+  marks the host slot lost in `NetplaySession` so the existing "Lost the connection to ..." modal
+  appears and OK ends the session cleanly; the client no longer blocks waiting for deltas.
 - **No Nagle:** `TCP_NODELAY` is set; socket buffers and 30 s send/receive timeouts are configured.
 - **Protocol versions:** lobby plan packets and session packets are bumped to **5** for the
   host-authoritative plan flag. Both ends must run the same build.
@@ -65,8 +76,8 @@ while making the host the single source of truth for world state and inputs.
 
 | File | Purpose |
 |---|---|
-| `host_authority.py` | Applies the live mode to a WiiCompiled checkout and is called by `apply-patches.py`. Copies/paches `runtime/src/hasr_live.{h,cpp}`, `frame_input`, `vi.cpp`, `runtime_config.h`, `netplay_session.*`, `netplay_lobby.*`, `netplay_start.cpp`, `settings_overlay.cpp`, `netplay_ui.cpp`, and the CMake zstd include path. Idempotent. |
-| `poc/runtime/hasr_live.h`, `poc/runtime/hasr_live.cpp` | Live host/client module: TCP listener/connector, keyframe/delta zstd stream, per-client sender threads, retry/ready handshake, digest verification, authoritative input wire frame. |
+| `host_authority.py` | Applies the live mode to a WiiCompiled checkout and is called by `apply-patches.py`. Copies/paches `runtime/src/hasr_live.{h,cpp}`, `frame_input`, `det_clock`, `vi.cpp`, `runtime_config.h`, `netplay_session.*`, `netplay_lobby.*`, `netplay_start.cpp`, `settings_overlay.cpp`, `netplay_ui.cpp`, and the CMake zstd include path. Idempotent. |
+| `poc/runtime/hasr_live.h`, `poc/runtime/hasr_live.cpp` | Live host/client module: TCP listener/connector, keyframe/delta zstd stream, per-client sender threads and control readers, ready handshake, resync keyframes, digest verification, catch-up pacing, authoritative input wire frame, lost-host reporting. |
 | `host_authority_poc.py`, `poc/runtime/hasr_poc.cpp`, `poc/hasr_receiver.py` | Earlier throwaway measurement/reconstruction POC kept as the feasibility evidence below. |
 | `apply-patches.py` | Calls `host_authority.apply(repo, report)` after the LAN and crash patches; adds config/UI/lobby/session gate. |
 
@@ -168,6 +179,61 @@ client 1/2: client frame=120 ... queued=3 digest=OK ... frame=840 ... queued=3 d
 host/client scene: STAGE 343, GAME_SETUP 573 on both clients; errors/mismatches 0
 ```
 
+### Keyframe resync after deliberate client corruption
+
+Client was started with `NSMBW_HASR_TEST_CORRUPT_FRAME=900`, which flips one byte of client MEM2
+page 38900 at frame 900; `NSMBW_HASR_VERIFY_EVERY=30` checks digests every 30 frames.
+
+```text
+host:   hasr-live: host got keyframe resync request
+host:   hasr-live: host resync keyframe frame=902 clients=1 raw=152.0MiB zstd=16.7MiB compress=86.29ms
+client: hasr-live: TEST client corrupted page 38900 at frame 900
+client: hasr-live: client requested keyframe resync (digest mismatch)
+client: hasr-live: client frame=900 ... digest=MISMATCH resync=0 catchup=off
+client: hasr-live: client resync keyframe queued frame=902 raw=159383552 compressed=17510218
+client: hasr-live: client resync keyframe applied frame=902 zstd=17099.8KiB digest=OK
+client: hasr-live: client frame=902 ... digest=- resync=1 catchup=off
+client: hasr-live: client frame=960 ... digest=OK resync=1 catchup=off
+resync requests=1, resync applied=1, host errors=0; the only client MISMATCH is the injected fault
+```
+
+This verifies that a client state divergence on a page the host did not itself modify is detected
+by the periodic digest and repaired by a host keyframe at the next frame.
+
+### Client stall recovery with catch-up pacing
+
+With the same 2-player setup, the client was stopped with `SIGSTOP` for 1.5 s and resumed:
+
+```text
+host:   hasr-live: host input fallback at frame 12 (total 1)
+...
+host:   hasr-live: host input fallback at frame 748 (total 30)
+host:   hasr-live: host input fallback at frame 838 (total 120)
+host:   hasr-live: host frame=840 ... clients=1
+host:   hasr-live: host frame=960 ... clients=1
+client: hasr-live: client catchup on (queued=43)
+client: hasr-live: client catchup off (queued=4)
+client: hasr-live: client frame=840 ... queued=3 digest=OK resync=0 catchup=off
+client: hasr-live: client frame=960 ... queued=3 digest=OK resync=0 catchup=off
+host/client scene: STAGE 343 on both; client errors=0; host fallback stopped after catch-up
+```
+
+The host kept running through the stall; the client's delta backlog triggered catch-up pacing and
+drained from 43 queued frames to 4 in one burst, then resumed paced 60 Hz with matching digests.
+
+### Host loss handling
+
+Host was killed with `SIGKILL` mid-session. The client logged:
+
+```text
+[runtime] hasr-live: client state connection closed
+[runtime] hasr-live: client state transport lost; reporting lost host
+[runtime] netplay: lost the host (host-authoritative state connection closed)
+```
+
+The existing session UI sees `lostSlot = 0` and shows the lost-connection modal; OK ends/restarts
+the session cleanly. Client fatal/error lines: 0.
+
 ## Original feasibility POC (still on branch)
 
 Before writing the live mode, the branch carried a measurement-only POC that answered whether
@@ -220,33 +286,40 @@ not emulator rewind. `DetHash` only hashes/dumps memory for diagnostics.
 
 | Model | Feasibility |
 |---|---|
-| **Authoritative mirror with host state + inputs (implemented)** | Host runs the world; clients apply host deltas + authoritative input frames at each retrace and run the same code to render. No full state restore needed, low implementation risk, byte-exact digest verified in tests. Requires both ends to run the same deterministic game build; pages a client mutates while the host does not are not individually corrected (long-term stale-page correction/keyframe resync is future work). |
+| **Authoritative mirror with host state + inputs (implemented)** | Host runs the world; clients apply host deltas + authoritative input frames at each retrace and run the same code to render. No full state restore needed, low implementation risk, byte-exact digest verified in tests. Requires both ends to run the same deterministic game build; periodic digest mismatches trigger a host keyframe resync (tested), so stale/client-only pages are corrected on the next frame. Mid-session late join/reconnect still needs frame/execution-state alignment. |
 | **Thin client / remote play streaming** | Host renders; stream video/audio or GPU commands; clients send input. Avoids client simulation/determinism, but needs low-latency encoder/decoder or GPU command replication. Not implemented. |
 | **Client simulation + rollback/restore** | Needs live full-state restore including native fiber stacks and GPU/HLE state; not practical without major runtime redesign. |
 | **Entity/event replication** | Needs deep hooks into translated game functions for one game revision; very large reverse-engineering effort. |
 
 ### Remaining work / limitations of the branch implementation
 
-- **Late join/reconnect/resync:** state clients currently connect during boot; after the first
-  frame the host refuses late TCP state clients and does not resync/reconnect a dropped client. A
-  production host-authoritative mode should add connection epochs, periodic keyframes or per-client
-  ack/retransmit with resync, and allow a client to catch up from a full keyframe.
-- **Stale client-only pages:** applying host deltas corrects pages the host changed; if a client's
-  local simulation diverges on a page the host never changes, it is not individually resent. The
-  deterministic mirror + authoritative input frame avoids this in tested runs (digest checks all OK),
-  but a robust design should track client dirty pages or compare hashes per page and resync.
-- **Client queue/backlog:** the client stores decompressed pending deltas in a `std::map` keyed by
-  frame; bounded memory/backlog handling and catch-up policy are future work. The host sender queue
-  is bounded (600 frames) and drops a ~10 s-lagging client.
-- **Host-disconnect UX:** the client's state receiver logs connection close and retry/UI handling
-  still rides on the existing session modal; a dedicated "host state lost" state is future work.
+- **Mid-session late join / reconnect:** clients connect during boot or join a new room. An
+  already-started session does not yet accept a brand-new client process mid-game or reconnect a
+  disconnected client to its old slot; resync to the current authoritative state on the same frame
+  works (below), but jumping frame numbers/execution state is not implemented. The host refuses a
+  late TCP connection after frame 1.
+- **Stale client-only pages (same-frame resync):** implemented and verified: a client digest
+  mismatch sends `Q`; the host compresses a full keyframe of the current baseline and queues it for
+  that client's next frame before the delta. Current resync compresses on the host game thread
+  (~86 ms for a 16.7 MiB compressed stage keyframe on Apple silicon), so a resync causes a brief
+  host hitch rather than a background compressed keyframe; background/keyframe-ring transfer is
+  future work.
+- **Client queue/backlog:** catch-up pacing now drains a large pending-delta queue quickly
+  (`SetCatchUp` skips wall-clock sleeps while queued >16, restores pacing at <=4), and the host
+  sender queue is bounded at 600 frames with slow clients dropped. The client's `std::map` itself is
+  still bounded only by the host's 600-frame queue and TCP closure; a hard per-client memory cap and
+  queue-aware catch-up backoff could be added later.
+- **Host-disconnect UX:** implemented through the existing `NetplaySession` lost-host status/modal
+  (`NotifyStateConnectionLost()`); the client logs the lost host and does not hang waiting for
+  deltas. Automatic reconnection to the same host game is still part of late-join/reconnect work.
 - **Performance on phones/Tailscale:** measurements are local Apple-silicon loopback. Host scans
   152 MiB per retrace (~3.7 ms), compresses delta ~0.3 ms, sends TCP sender-thread queue; client
   applies ~0.02 ms but hashes 152 MiB every 60 frames (~8.7 ms). Real Wi-Fi/Tailscale/iOS/Windows
   behavior and dirty-page optimization remain unmeasured.
-- **Keyframe transfer:** currently compressed in memory in the host game thread (about 1.4 MiB at
-  the early boot keyframe; later keyframes would be larger) and sent via the per-client sender
-  thread; network streaming/chunked keyframe recovery is future work.
+- **Keyframe transfer:** keyframe/resync packets are compressed in memory in the host game thread
+  (initial keyframe ~1.4 MiB at boot; stage resync keyframe ~16.7 MiB, ~86 ms compression) and sent
+  via the per-client sender thread; chunked streaming/background keyframe compression is future
+  work.
 - **Protocol compatibility:** both host and clients must use this branch's protocol version 5 (or
   later); old lockstep builds will not join a host-authoritative room.
 
@@ -254,7 +327,8 @@ not emulator rewind. `DetHash` only hashes/dumps memory for diagnostics.
 
 1. Test the branch across real devices (Mac↔iOS via live container/manual relaunch, Mac↔Windows,
    Linux) and over Wi-Fi/Tailscale; measure frame pacing, digest match rate, and recovery.
-2. Add late join/reconnect + periodic keyframe/resync and client dirty-page reconciliation.
+2. Add mid-session late join/reconnect (frame/execution-state alignment) and background keyframe
+   compression / per-client keyframe ring.
 3. Optimize the host capture path (dirty-page tracking instead of scanning all 152 MiB every frame)
    and client verification cadence, then consider adaptive delta rate when links are slow.
 4. If a true thin-client experience (no client simulation/determinism requirement) is desired,

@@ -1,17 +1,19 @@
 // Host-authoritative state replication (live mode, experimental).
 //
-// Enabled only when NSMBW_HASR_LIVE=1 and a netplay session starts. The host listens on TCP
-// <local UDP port>; clients connect and receive a zstd-compressed 152 MiB keyframe (MEM1 + MEM2)
-// followed by zstd-compressed page deltas, one per authoritative VI retrace. The game thread on
-// the client blocks at each retrace until that frame's delta is applied, so it renders the host's
-// authoritative state. Inputs still travel through the existing NetplaySession lockstep packet
-// path; this module supplies authority for world state.
+// Enabled from the host's [netplay] host_authoritative setting or NSMBW_HASR_LIVE=1. The host
+// listens on TCP <local UDP port>; clients connect and receive a zstd-compressed 152 MiB keyframe
+// (MEM1 + MEM2) followed by zstd-compressed page deltas + authoritative input frames, one per VI
+// retrace. Clients apply state/input at each retrace and mirror the host; clients can request a
+// full keyframe resync when a digest mismatches. Host input scheduling falls back to the latest
+// received input for a slot instead of blocking on a slow client.
 #include "hasr_live.h"
 
+#include "det_clock.h"
 #include "frame_input.h"
 #include "hle/audio/ax_dsp.h"
 #include "memory.h"
 #include "netplay/net_socket.h"
+#include "netplay_session.h"
 #include "runtime_log.h"
 
 #include <xxhash.h>
@@ -200,6 +202,8 @@ struct ClientLink {
     bool stop = false;
     bool failed = false;
     std::atomic_bool ready{false};
+    std::atomic_bool controlStarted{false};
+    std::atomic_bool resyncRequested{false};
 };
 
 struct Shared {
@@ -228,6 +232,7 @@ struct Shared {
     uint64_t hostMaxCompressed = 0;
     uint64_t hostDigestMismatches = 0;
     uint64_t hostLastKeyframeCompressed = 0;
+    uint64_t hostResyncKeyframes = 0;
     size_t lastCompressedSize = 0;
     uint32_t lastChangedPages = 0;
 
@@ -239,6 +244,7 @@ struct Shared {
     std::mutex queueMutex;
     std::condition_variable queueCv;
     bool haveKeyframe = false;
+    bool initialKeyframeReceived = false;
     std::vector<uint8_t> keyframe;
     uint64_t keyframeDigest = 0;
     struct FramePacket {
@@ -249,11 +255,19 @@ struct Shared {
         std::vector<uint8_t> raw;
     };
     std::map<uint32_t, FramePacket> frames;
+    std::map<uint32_t, FramePacket> resyncKeyframes;
+    std::atomic_bool connectionLost{false};
+    bool catchup = false;
+    bool resyncPending = false;
     uint64_t clientFrames = 0;
     uint64_t clientTotalRaw = 0;
     uint64_t clientTotalCompressed = 0;
     uint64_t clientDigestMatches = 0;
     uint64_t clientDigestMismatches = 0;
+    uint64_t clientMaxQueued = 0;
+    uint64_t clientResyncRequests = 0;
+    uint64_t clientResyncApplied = 0;
+    uint64_t clientResyncVerified = 0;
 };
 
 Shared& State() {
@@ -377,14 +391,16 @@ bool Decompress(const uint8_t* compressed, size_t compressedSize, uint32_t rawSi
     return true;
 }
 
-void SendPacketToClients(uint8_t type, uint32_t frame, const std::vector<uint8_t>& raw,
-                         uint32_t flags, uint64_t digest, int level, double& compressMs, double& sendMs) {
-    Shared& st = State();
+std::shared_ptr<std::vector<uint8_t>> BuildPacket(uint8_t type, uint32_t frame, const std::vector<uint8_t>& raw,
+                                                  uint32_t flags, uint64_t digest, int level, double& compressMs,
+                                                  size_t& compressedSize) {
     std::vector<uint8_t> compressed;
     if (!Compress(raw, compressed, level, compressMs)) {
         RT_LOGF(RT_TAG_RUNTIME, "hasr-live: host compress failed frame=%u type=%u\n", frame, type);
-        return;
+        compressedSize = 0;
+        return nullptr;
     }
+    compressedSize = compressed.size();
     uint8_t header[kHeaderSize] = {};
     PutU32(header + 0, kMagic);
     header[4] = kVersion;
@@ -395,56 +411,111 @@ void SendPacketToClients(uint8_t type, uint32_t frame, const std::vector<uint8_t
     PutU32(header + 16, static_cast<uint32_t>(compressed.size()));
     PutU32(header + 20, Crc32(compressed.data(), compressed.size()));
     PutU64(header + 24, digest);
-
-    const auto sendStart = Clock::now();
     auto packet = std::make_shared<std::vector<uint8_t>>(kHeaderSize + compressed.size());
     std::memcpy(packet->data(), header, kHeaderSize);
     if (!compressed.empty()) {
         std::memcpy(packet->data() + kHeaderSize, compressed.data(), compressed.size());
     }
+    return packet;
+}
+
+// Returns true when queued; false when the link is failed/stopped or fell too far behind.
+bool EnqueueToLink(std::shared_ptr<ClientLink> link, const std::shared_ptr<const std::vector<uint8_t>>& packet) {
+    std::lock_guard<std::mutex> linkLock(link->mutex);
+    if (link->failed || link->stop) {
+        return false;
+    }
+    if (link->queue.size() >= 600) {
+        // A client that has fallen ~10 s behind must not back-pressure the host.
+        link->failed = true;
+        link->stop = true;
+        link->cv.notify_all();
+        return false;
+    }
+    link->queue.push_back(packet);
+    link->cv.notify_one();
+    return true;
+}
+
+void SendPacketToClients(uint8_t type, uint32_t frame, const std::vector<uint8_t>& raw,
+                         uint32_t flags, uint64_t digest, int level, double& compressMs, double& sendMs) {
+    Shared& st = State();
+    size_t compressedSize = 0;
+    auto packet = BuildPacket(type, frame, raw, flags, digest, level, compressMs, compressedSize);
+    if (!packet) {
+        return;
+    }
+    const auto sendStart = Clock::now();
     size_t dropped = 0;
     size_t delivered = 0;
     {
         std::lock_guard<std::mutex> lock(st.clientsMutex);
         for (auto it = st.clients.begin(); it != st.clients.end();) {
-            auto link = *it;
-            bool drop = false;
-            {
-                std::lock_guard<std::mutex> linkLock(link->mutex);
-                if (link->failed || link->stop) {
-                    drop = true;
-                } else if (link->queue.size() >= 600) {
-                    // A client that has fallen ~10 s behind must not back-pressure the host.
-                    drop = true;
-                    link->failed = true;
-                    link->stop = true;
-                    link->cv.notify_all();
-                } else {
-                    link->queue.push_back(packet);
-                    link->cv.notify_one();
-                }
-            }
-            if (drop) {
-                ++dropped;
-                it = st.clients.erase(it);
-            } else {
+            if (EnqueueToLink(*it, packet)) {
                 ++delivered;
                 ++it;
+            } else {
+                ++dropped;
+                it = st.clients.erase(it);
             }
         }
     }
     sendMs = std::chrono::duration<double, std::milli>(Clock::now() - sendStart).count();
     if (type == kTypeKeyframe) {
-        st.hostLastKeyframeCompressed = compressed.size();
+        st.hostLastKeyframeCompressed = compressedSize;
     }
-    st.lastCompressedSize = compressed.size();
+    st.lastCompressedSize = compressedSize;
     st.hostTotalRaw += raw.size();
-    st.hostTotalCompressed += compressed.size();
+    st.hostTotalCompressed += compressedSize;
     st.hostMaxRaw = std::max<uint64_t>(st.hostMaxRaw, raw.size());
-    st.hostMaxCompressed = std::max<uint64_t>(st.hostMaxCompressed, compressed.size());
+    st.hostMaxCompressed = std::max<uint64_t>(st.hostMaxCompressed, compressedSize);
     if (dropped != 0) {
         RT_LOGF(RT_TAG_RUNTIME, "hasr-live: host dropped %zu slow state client(s) (delivered=%zu)\n", dropped, delivered);
     }
+}
+
+bool AnyResyncRequested() {
+    Shared& st = State();
+    std::lock_guard<std::mutex> lock(st.clientsMutex);
+    for (const auto& link : st.clients) {
+        if (link->resyncRequested.load(std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void SendResyncKeyframes(uint32_t retrace, uint64_t digest) {
+    Shared& st = State();
+    double compressMs = 0;
+    size_t compressedSize = 0;
+    auto packet = BuildPacket(kTypeKeyframe, retrace, st.baseline, kFlagDigest, digest, 3, compressMs, compressedSize);
+    if (!packet) {
+        return;
+    }
+    size_t delivered = 0;
+    {
+        std::lock_guard<std::mutex> lock(st.clientsMutex);
+        for (auto it = st.clients.begin(); it != st.clients.end();) {
+            auto link = *it;
+            if (!link->resyncRequested.exchange(false, std::memory_order_acq_rel)) {
+                ++it;
+                continue;
+            }
+            if (EnqueueToLink(link, packet)) {
+                ++delivered;
+                ++it;
+            } else {
+                it = st.clients.erase(it);
+            }
+        }
+    }
+    st.hostResyncKeyframes += delivered;
+    st.hostLastKeyframeCompressed = compressedSize;
+    RT_LOGF(RT_TAG_RUNTIME,
+            "hasr-live: host resync keyframe frame=%u clients=%zu raw=%.1fMiB zstd=%.1fMiB compress=%.2fms\n",
+            retrace, delivered, st.baseline.size() / (1024.0 * 1024.0),
+            compressedSize / (1024.0 * 1024.0), compressMs);
 }
 
 void ClientSendLoop(std::shared_ptr<ClientLink> link) {
@@ -471,6 +542,53 @@ void ClientSendLoop(std::shared_ptr<ClientLink> link) {
     if (link->fd != kInvalid) {
         CloseNative(link->fd);
         link->fd = kInvalid;
+    }
+}
+
+int RecvOneControlByte(NativeSocket fd, char& out) {
+#if defined(_WIN32)
+    const int n = ::recv(fd, &out, 1, 0);
+    if (n == 1) return 1;
+    if (n == 0) return -1;
+    const int err = WSAGetLastError();
+    if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK || err == WSAEINTR) return 0;
+    return -1;
+#else
+    const ssize_t n = ::recv(fd, &out, 1, 0);
+    if (n == 1) return 1;
+    if (n == 0) return -1;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+    return -1;
+#endif
+}
+
+void ClientControlLoop(std::shared_ptr<ClientLink> link) {
+    while (true) {
+        {
+            std::lock_guard<std::mutex> lock(link->mutex);
+            if (link->stop) {
+                break;
+            }
+        }
+        char byte = 0;
+        const int result = RecvOneControlByte(link->fd, byte);
+        if (result == 0) {
+            continue;  // 30 s recv timeout: control channel is idle
+        }
+        if (result < 0) {
+            std::lock_guard<std::mutex> lock(link->mutex);
+            if (!link->stop) {
+                link->failed = true;
+                link->stop = true;
+                link->cv.notify_all();
+                RT_LOGF(RT_TAG_RUNTIME, "hasr-live: host state control channel closed\n");
+            }
+            break;
+        }
+        if (byte == 'Q') {
+            link->resyncRequested.store(true, std::memory_order_release);
+            RT_LOGF(RT_TAG_RUNTIME, "hasr-live: host got keyframe resync request\n");
+        }
     }
 }
 
@@ -544,6 +662,10 @@ void HostSendDelta(uint32_t retrace, bool includeDigest) {
         ++changed;
     }
     const uint64_t digest = includeDigest ? XXH3_64bits(st.baseline.data(), st.baseline.size()) : 0;
+    if (AnyResyncRequested()) {
+        const uint64_t resyncDigest = XXH3_64bits(st.baseline.data(), st.baseline.size());
+        SendResyncKeyframes(retrace, resyncDigest);
+    }
     double compressMs = 0, sendMs = 0;
     st.lastChangedPages = changed;
     SendPacketToClients(kTypeDelta, retrace, st.deltaRaw, includeDigest ? kFlagDigest : 0, digest,
@@ -622,6 +744,11 @@ void HostStartAndSend() {
         }
         if (ready >= snapshot.size() || Clock::now() >= readyDeadline) {
             RT_LOGF(RT_TAG_RUNTIME, "hasr-live: host clients ready %zu/%zu\n", ready, snapshot.size());
+            for (const auto& link : snapshot) {
+                if (!link->failed && !link->controlStarted.exchange(true)) {
+                    std::thread(ClientControlLoop, link).detach();
+                }
+            }
             break;
         }
     }
@@ -649,12 +776,53 @@ void HostOnRetrace(uint32_t retrace) {
     HostSendDelta(retrace, includeDigest);
 }
 
+void ReportStateLost(Shared& st) {
+    if (!st.connectionLost.exchange(true, std::memory_order_acq_rel)) {
+        {
+            std::lock_guard<std::mutex> lock(st.queueMutex);
+            st.queueCv.notify_all();
+        }
+        DetClock::SetCatchUp(false);
+        RT_LOGF(RT_TAG_RUNTIME, "hasr-live: client state transport lost; reporting lost host\n");
+        NetplaySession::NotifyStateConnectionLost();
+    }
+}
+
+void RequestResync(Shared& st, const char* reason) {
+    if (st.connectionLost.load(std::memory_order_acquire) || st.resyncPending) {
+        return;
+    }
+    st.resyncPending = true;
+    ++st.clientResyncRequests;
+    const char request = 'Q';
+    if (!SendAll(st.clientSocket, &request, 1)) {
+        ReportStateLost(st);
+        return;
+    }
+    RT_LOGF(RT_TAG_RUNTIME, "hasr-live: client requested keyframe resync (%s)\n", reason);
+}
+
+void UpdateCatchUp(Shared& st, size_t queued) {
+    st.clientMaxQueued = std::max<uint64_t>(st.clientMaxQueued, queued);
+    const bool want = st.catchup ? queued > 4 : queued > 16;
+    if (want == st.catchup) {
+        return;
+    }
+    st.catchup = want;
+    DetClock::SetCatchUp(want);
+    if (!want) {
+        DetClock::ResetPacing();
+    }
+    RT_LOGF(RT_TAG_RUNTIME, "hasr-live: client catchup %s (queued=%zu)\n", want ? "on" : "off", queued);
+}
+
 void ClientReceiverLoop() {
     Shared& st = State();
     uint8_t header[kHeaderSize];
     while (!st.stop.load(std::memory_order_relaxed)) {
         if (!RecvAll(st.clientSocket, header, sizeof(header))) {
             RT_LOGF(RT_TAG_RUNTIME, "hasr-live: client state connection closed\n");
+            ReportStateLost(st);
             break;
         }
         const uint32_t magic = GetU32(header + 0);
@@ -669,11 +837,13 @@ void ClientReceiverLoop() {
         if (magic != kMagic || version != kVersion || compressedSize > 200u * 1024u * 1024u) {
             RT_LOGF(RT_TAG_RUNTIME, "hasr-live: client bad header magic=%08X ver=%u type=%u size=%u\n",
                     magic, version, type, compressedSize);
+            ReportStateLost(st);
             break;
         }
         std::vector<uint8_t> compressed(compressedSize);
         if (compressedSize != 0 && !RecvAll(st.clientSocket, compressed.data(), compressedSize)) {
             RT_LOGF(RT_TAG_RUNTIME, "hasr-live: client truncated payload frame=%u\n", frame);
+            ReportStateLost(st);
             break;
         }
         if (Crc32(compressed.data(), compressed.size()) != crc) {
@@ -686,23 +856,40 @@ void ClientReceiverLoop() {
                     frame, type, rawSize);
             continue;
         }
-        std::lock_guard<std::mutex> lock(st.queueMutex);
-        if (type == kTypeKeyframe) {
-            st.keyframe = std::move(raw);
-            st.keyframeDigest = digest;
-            st.haveKeyframe = true;
-            RT_LOGF(RT_TAG_RUNTIME, "hasr-live: client keyframe received raw=%zu compressed=%u digest=%016llx\n",
-                    st.keyframe.size(), compressedSize, static_cast<unsigned long long>(digest));
-        } else if (type == kTypeDelta) {
-            Shared::FramePacket packet;
-            packet.rawSize = rawSize;
-            packet.compressedSize = compressedSize;
-            packet.digest = digest;
-            packet.hasDigest = (flags & kFlagDigest) != 0;
-            packet.raw = std::move(raw);
-            st.frames[frame] = std::move(packet);
+        {
+            std::lock_guard<std::mutex> lock(st.queueMutex);
+            if (type == kTypeKeyframe) {
+                if (!st.initialKeyframeReceived) {
+                    st.keyframe = std::move(raw);
+                    st.keyframeDigest = digest;
+                    st.haveKeyframe = true;
+                    st.initialKeyframeReceived = true;
+                    RT_LOGF(RT_TAG_RUNTIME,
+                            "hasr-live: client keyframe received raw=%zu compressed=%u digest=%016llx\n",
+                            st.keyframe.size(), compressedSize, static_cast<unsigned long long>(digest));
+                } else {
+                    Shared::FramePacket packet;
+                    packet.rawSize = rawSize;
+                    packet.compressedSize = compressedSize;
+                    packet.digest = digest;
+                    packet.hasDigest = (flags & kFlagDigest) != 0;
+                    packet.raw = std::move(raw);
+                    st.resyncKeyframes[frame] = std::move(packet);
+                    RT_LOGF(RT_TAG_RUNTIME,
+                            "hasr-live: client resync keyframe queued frame=%u raw=%u compressed=%u\n",
+                            frame, rawSize, compressedSize);
+                }
+            } else if (type == kTypeDelta) {
+                Shared::FramePacket packet;
+                packet.rawSize = rawSize;
+                packet.compressedSize = compressedSize;
+                packet.digest = digest;
+                packet.hasDigest = (flags & kFlagDigest) != 0;
+                packet.raw = std::move(raw);
+                st.frames[frame] = std::move(packet);
+            }
+            st.queueCv.notify_all();
         }
-        st.queueCv.notify_all();
     }
 }
 
@@ -782,6 +969,27 @@ void ApplyRawDelta(const uint8_t* data, size_t size, uint8_t* mem1, uint8_t* mem
     if (malformed) *malformed = bad;
 }
 
+void ApplyClientTestCorruption(uint32_t retrace, uint8_t* mem1, uint8_t* mem2) {
+    static const uint32_t corruptFrame = [] {
+        const char* value = std::getenv("NSMBW_HASR_TEST_CORRUPT_FRAME");
+        return value != nullptr && *value != '\0' ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
+    }();
+    static const uint32_t corruptPage = [] {
+        const char* value = std::getenv("NSMBW_HASR_TEST_CORRUPT_PAGE");
+        return value != nullptr && *value != '\0' ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 38900u;
+    }();
+    static bool done = false;
+    if (corruptFrame == 0 || done || retrace != corruptFrame || corruptPage >= kTotalPages) {
+        return;
+    }
+    done = true;
+    uint8_t* dest = corruptPage < kMem1Pages
+                        ? mem1 + static_cast<size_t>(corruptPage) * kPageSize
+                        : mem2 + static_cast<size_t>(corruptPage - kMem1Pages) * kPageSize;
+    dest[17] ^= 0x5A;
+    RT_LOGF(RT_TAG_RUNTIME, "hasr-live: TEST client corrupted page %u at frame %u\n", corruptPage, retrace);
+}
+
 void ClientOnRetrace(uint32_t retrace) {
     Shared& st = State();
     uint8_t* mem1 = Mem1Ptr();
@@ -790,11 +998,20 @@ void ClientOnRetrace(uint32_t retrace) {
         st.clientFirstRetrace = retrace;
         st.clientStarted = true;
     }
+    if (st.connectionLost.load(std::memory_order_acquire)) {
+        return;
+    }
     const auto waitStart = Clock::now();
     std::unique_lock<std::mutex> lock(st.queueMutex);
     if (retrace == st.clientFirstRetrace) {
-        if (!st.queueCv.wait_for(lock, std::chrono::seconds(30), [&] { return st.haveKeyframe; })) {
+        if (!st.queueCv.wait_for(lock, std::chrono::seconds(30),
+                                 [&] { return st.haveKeyframe || st.connectionLost.load(); })) {
+            lock.unlock();
             RT_LOGF(RT_TAG_RUNTIME, "hasr-live: client timed out waiting for keyframe\n");
+            ReportStateLost(st);
+            return;
+        }
+        if (st.connectionLost.load()) {
             return;
         }
         if (st.keyframe.size() != kTotalBytes) {
@@ -804,8 +1021,10 @@ void ClientOnRetrace(uint32_t retrace) {
         std::memcpy(mem1, st.keyframe.data(), kMem1Size);
         std::memcpy(mem2, st.keyframe.data() + kMem1Size, kMem2Size);
         const uint64_t localDigest = HashMemory(mem1, mem2);
+        bool initialDigestOk = true;
         if (localDigest != st.keyframeDigest) {
             ++st.clientDigestMismatches;
+            initialDigestOk = false;
             RT_LOGF(RT_TAG_RUNTIME, "hasr-live: client keyframe digest mismatch host=%016llx local=%016llx\n",
                     static_cast<unsigned long long>(st.keyframeDigest),
                     static_cast<unsigned long long>(localDigest));
@@ -817,23 +1036,69 @@ void ClientOnRetrace(uint32_t retrace) {
         st.keyframe.clear();
         st.keyframe.shrink_to_fit();
         st.haveKeyframe = false;
+        if (!initialDigestOk) {
+            lock.unlock();
+            RequestResync(st, "initial keyframe digest mismatch");
+            lock.lock();
+        }
     }
     auto it = st.frames.find(retrace);
     if (!st.queueCv.wait_for(lock, std::chrono::seconds(10), [&] {
             it = st.frames.find(retrace);
-            return it != st.frames.end();
+            return it != st.frames.end() || st.connectionLost.load();
         })) {
+        lock.unlock();
         RT_LOGF(RT_TAG_RUNTIME, "hasr-live: client timed out waiting for frame %u\n", retrace);
+        ReportStateLost(st);
+        return;
+    }
+    if (st.connectionLost.load() && it == st.frames.end()) {
         return;
     }
     Shared::FramePacket packet = std::move(it->second);
     st.frames.erase(it);
+    Shared::FramePacket resyncKeyframe;
+    bool haveResyncKeyframe = false;
+    auto kit = st.resyncKeyframes.find(retrace);
+    if (kit != st.resyncKeyframes.end()) {
+        resyncKeyframe = std::move(kit->second);
+        st.resyncKeyframes.erase(kit);
+        haveResyncKeyframe = true;
+    }
     const size_t queued = st.frames.size();
     lock.unlock();
+
     const auto applyStart = Clock::now();
+    bool resyncDigestOk = true;
+    if (haveResyncKeyframe) {
+        if (resyncKeyframe.raw.size() != kTotalBytes) {
+            resyncDigestOk = false;
+            RT_LOGF(RT_TAG_RUNTIME, "hasr-live: client resync keyframe size mismatch %zu\n",
+                    resyncKeyframe.raw.size());
+        } else {
+            std::memcpy(mem1, resyncKeyframe.raw.data(), kMem1Size);
+            std::memcpy(mem2, resyncKeyframe.raw.data() + kMem1Size, kMem2Size);
+            const uint64_t localDigest = HashMemory(mem1, mem2);
+            resyncDigestOk = !resyncKeyframe.hasDigest || localDigest == resyncKeyframe.digest;
+            if (resyncDigestOk) {
+                ++st.clientResyncVerified;
+                ++st.clientDigestMatches;
+                st.resyncPending = false;
+            } else {
+                ++st.clientDigestMismatches;
+            }
+            ++st.clientResyncApplied;
+            RT_LOGF(RT_TAG_RUNTIME,
+                    "hasr-live: client resync keyframe applied frame=%u zstd=%.1fKiB digest=%s\n",
+                    retrace, resyncKeyframe.compressedSize / 1024.0, resyncDigestOk ? "OK" : "MISMATCH");
+            resyncKeyframe.raw.clear();
+            resyncKeyframe.raw.shrink_to_fit();
+        }
+    }
     size_t pages = 0;
     bool malformed = false;
     ApplyRawDelta(packet.raw.data(), packet.raw.size(), mem1, mem2, &pages, &malformed);
+    ApplyClientTestCorruption(retrace, mem1, mem2);
     bool digestOk = true;
     bool checked = false;
     if (packet.hasDigest) {
@@ -848,17 +1113,22 @@ void ClientOnRetrace(uint32_t retrace) {
     } else if (malformed) {
         digestOk = false;
     }
+    if ((checked && !digestOk) || malformed || (haveResyncKeyframe && !resyncDigestOk)) {
+        RequestResync(st, malformed ? "malformed delta" : "digest mismatch");
+    }
     const double applyMs = std::chrono::duration<double, std::milli>(Clock::now() - applyStart).count();
     const double waitMs = std::chrono::duration<double, std::milli>(applyStart - waitStart).count();
+    UpdateCatchUp(st, queued);
     ++st.clientFrames;
     st.clientTotalRaw += packet.raw.size();
     st.clientTotalCompressed += packet.compressedSize;
-    if (st.clientFrames <= 3 || st.clientFrames % 120 == 0 || (checked && !digestOk)) {
+    if (st.clientFrames <= 3 || st.clientFrames % 120 == 0 || (checked && !digestOk) || haveResyncKeyframe) {
         RT_LOGF(RT_TAG_RUNTIME,
                 "hasr-live: client frame=%u pages=%zu raw=%.1fKiB zstd=%.1fKiB apply=%.2fms wait=%.2fms "
-                "queued=%zu digest=%s\n",
+                "queued=%zu digest=%s resync=%llu catchup=%s\n",
                 retrace, pages, packet.raw.size() / 1024.0, packet.compressedSize / 1024.0, applyMs, waitMs,
-                queued, checked ? (digestOk ? "OK" : "MISMATCH") : "-");
+                queued, checked ? (digestOk ? "OK" : "MISMATCH") : "-",
+                static_cast<unsigned long long>(st.clientResyncApplied), st.catchup ? "on" : "off");
     }
 }
 

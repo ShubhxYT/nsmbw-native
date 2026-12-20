@@ -132,9 +132,15 @@ def patch_session(repo: pathlib.Path, report: list[str]) -> None:
         if status_marker in htext:
             htext = htext.replace(status_marker, "    bool adaptiveDelay = false;\n    bool hostAuthoritative = false;\n    int lostSlot = -1;", 1)
             changed_h = True
+    if "NotifyStateConnectionLost" not in htext:
+        marker = "void Shutdown();\n"
+        if marker not in htext:
+            raise SystemExit(f"{header}: Shutdown declaration marker missing")
+        htext = htext.replace(marker, marker + "\n// HasrLive: the state transport to the host closed; surface it as a lost host in the session UI.\nvoid NotifyStateConnectionLost();\n", 1)
+        changed_h = True
     if changed_h:
         header.write_text(htext)
-        report.append("HASR live: added hostAuthoritative to NetplaySession config/status")
+        report.append("HASR live: added hostAuthoritative / NotifyStateConnectionLost to NetplaySession header")
 
     path = repo / "runtime/src/netplay/netplay_session.cpp"
     text = path.read_text()
@@ -319,6 +325,26 @@ def patch_session(repo: pathlib.Path, report: list[str]) -> None:
             raise SystemExit(f"{path}: GetStatus adaptiveDelay marker missing")
         text = text.replace(marker, marker + "    status.hostAuthoritative = s.config.hostAuthoritative;\n", 1)
         changed = True
+    if "Status GetStatus()" in text and "void NotifyStateConnectionLost()" not in text:
+        marker = "Status GetStatus() {"
+        if marker not in text:
+            raise SystemExit(f"{path}: GetStatus definition marker missing")
+        impl = """void NotifyStateConnectionLost() {
+    Session* s = g_session;
+    if (s == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(s->mutex);
+    if (!s->IsHost() && s->lostSlot < 0) {
+        s->lostSlot = 0;
+        RT_LOGF(RT_TAG_RUNTIME, "netplay: lost the host (host-authoritative state connection closed)\\n");
+    }
+    s->inputArrived.notify_all();
+}
+
+"""
+        text = text.replace(marker, impl + marker, 1)
+        changed = True
     if changed:
         path.write_text(text)
         report.append("HASR live: wired HasrLive::Configure and authoritative input scheduling into NetplaySession")
@@ -415,6 +441,45 @@ def patch_ui(repo: pathlib.Path, report: list[str]) -> None:
         report.append("HASR live: added HA marker to session latency HUD")
 
 
+def patch_det_clock(repo: pathlib.Path, report: list[str]) -> None:
+    header = repo / "runtime/include/det_clock.h"
+    htext = header.read_text()
+    changed_h = False
+    if "SetCatchUp" not in htext:
+        marker = "void ResetPacing() noexcept;\n"
+        if marker not in htext:
+            raise SystemExit(f"{header}: ResetPacing marker missing")
+        htext = htext.replace(marker, "// HASR live: a catching-up client skips wall-clock pacing until its state queue drains.\nvoid SetCatchUp(bool enabled) noexcept;\n" + marker, 1)
+        changed_h = True
+    if changed_h:
+        header.write_text(htext)
+    impl = repo / "runtime/src/det_clock.cpp"
+    text = impl.read_text()
+    changed = False
+    if "g_catchUp" not in text:
+        marker = "std::atomic<uint64_t> g_now{0};\n"
+        if marker not in text:
+            raise SystemExit(f"{impl}: g_now marker missing")
+        text = text.replace(marker, marker + "std::atomic_bool g_catchUp{false};\n", 1)
+        changed = True
+    if "if (g_catchUp.load(std::memory_order_relaxed))" not in text:
+        marker = "void PaceTo(uint64_t ticks) {\n"
+        if marker not in text:
+            raise SystemExit(f"{impl}: PaceTo marker missing")
+        text = text.replace(marker, marker + "    if (g_catchUp.load(std::memory_order_relaxed)) {\n        return;\n    }\n", 1)
+        changed = True
+    if "void SetCatchUp(bool enabled) noexcept" not in text:
+        marker = "void ResetPacing() noexcept {\n"
+        if marker not in text:
+            raise SystemExit(f"{impl}: ResetPacing marker missing")
+        text = text.replace(marker, "void SetCatchUp(bool enabled) noexcept {\n    g_catchUp.store(enabled, std::memory_order_relaxed);\n}\n\n" + marker, 1)
+        changed = True
+    if changed:
+        impl.write_text(text)
+    if changed_h or changed:
+        report.append("HASR live: added DetClock catch-up pacing control")
+
+
 def patch_cmake(repo: pathlib.Path, report: list[str]) -> None:
     path = repo / "runtime/cmake/PublicProducts.cmake"
     text = path.read_text()
@@ -446,6 +511,7 @@ def apply(repo: pathlib.Path, report: list[str] | None = None) -> None:
     patch_lobby(repo, report)
     patch_start(repo, report)
     patch_ui(repo, report)
+    patch_det_clock(repo, report)
     patch_cmake(repo, report)
 
 
