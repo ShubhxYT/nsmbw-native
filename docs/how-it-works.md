@@ -51,6 +51,7 @@ Windows. Upstream calls it WiiCompiled; the output binary keeps that name.
 | Input buffer | Lockstep can only run as fast as the slowest input, so the buffer must cover the real ping and jitter. It was half the round trip plus a fixed 12 ms, rounded down, capped at 8 frames — too small for anything past a LAN, which shows up as a hitch followed by frames skipping to catch up. |
 | Latency readout | A session shows `N ms  delay N` at the top of the screen — the worst round trip to each peer and the input delay in force — so the buffer can be tuned against the link. |
 | LAN stability | Reliable start acknowledgement/cancellation, fallback host addresses and multicast discovery, save-transfer progress/timeouts, live adaptive input delay, clean leave/end handling and a paused desync diagnostic for desktop LAN sessions (`lan_patches.py`). |
+| Host-authoritative LAN mode | Experimental opt-in host mode: host resolves inputs without waiting on slow clients and streams zstd-compressed MEM1/MEM2 keyframes/page deltas plus authoritative input frames to TCP mirror clients that apply them per VI retrace and verify memory digests; F10 LAN toggle, room-plan/session handoff, `HA` HUD marker (`host_authority.py`, `poc/runtime/hasr_live.cpp`). |
 
 **4. The packaging.** On macOS the app is self-contained: the binary and its runtime assets
 (`dsp_coef.bin`, pipeline cache, `cacert.pem`, bootstrap NAND seeds) live in `Contents/MacOS/bin`,
@@ -81,6 +82,14 @@ host that was killed has it recovered at next launch. Joiners keep no save — t
 session. Leaving sends a goodbye that ends the session cleanly for the other players, and if a device
 disappears or the memory hashes disagree, the frame pauses and a modal reports the player/frame rather
 than continuing out of sync.
+
+An experimental **host-authoritative** mode is also available on this branch (F10 › LAN settings on
+the host). Instead of exchanging only inputs, the host schedules all player inputs and streams
+compressed MEM1/MEM2 keyframes and page deltas plus its authoritative input frames over TCP to
+clients, which mirror the state at each VI retrace and verify full-memory digests. The host does not
+wait for client simulation; if a client's exact input record is late it continues with that slot's
+latest received input. See [host-authoritative-state-replication.md](host-authoritative-state-replication.md)
+for the protocol, measurements, and remaining limits (late join/reconnect and real-device testing).
 
 Because it is lockstep, latency is a buffer, not a prediction: every device must hold each frame until
 every player's input for it has arrived. The automatic buffer starts from the worst measured round

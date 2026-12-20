@@ -139,6 +139,12 @@ See the [Switch rebuild guide](docs/REBUILD.md#standalone-nsp-builder) for detai
   [docs/ios.md](docs/ios.md#lan-play-on-ios-manual-relaunch). A session shows `N ms  delay N` at the
   top of the screen: the round trip and input delay in force. Auto input delay adapts live to
   stalls/jitter; a manual **F10 › LAN › Input delay** value pins a fixed delay instead.
+- **Host-authoritative LAN mode (experimental):** enable **F10 › LAN › Host-authoritative state
+  replication** on the host before creating a room. The host runs the authoritative world and sends
+  compressed MEM1/MEM2 keyframes + page deltas and authoritative input frames over TCP; clients mirror
+  it and show an `HA` marker beside the latency readout. Both ends need this branch build; late
+  join/reconnect is not implemented yet. See
+  [docs/host-authoritative-state-replication.md](docs/host-authoritative-state-replication.md).
 - Saves: `~/Library/Application Support/WiiCompiled/NAND` (macOS),
   `%USERPROFILE%\Documents\MarioWiiSaveData\NAND` (Windows), and on iOS
   `Documents/WiiCompiled/NAND` inside the app's container.
@@ -183,6 +189,12 @@ applies them idempotently and reports each one, so reruns are safe:
 13. **iOS LAN manual relaunch.** iOS cannot `execv` itself, so starting a room writes the session
     files and asks the player to close and reopen the app; adds local-network/Bonjour usage
     declarations, a longer pending-session lifetime and a 60-second initial join grace.
+14. **Host-authoritative LAN mode (experimental).** Opt-in on the host: the host schedules inputs
+    (falling back to the latest received input instead of waiting) and streams zstd-compressed
+    MEM1/MEM2 keyframes/page deltas plus authoritative input frames to TCP mirror clients that apply
+    them at each VI retrace and verify full-memory digests. The room plan, session file and F10 LAN
+    settings carry the mode; lobby/session protocol versions are 5. See
+    [docs/host-authoritative-state-replication.md](docs/host-authoritative-state-replication.md).
 
 The iOS build adds `patches/ios-port.patch` on top: an iOS platform branch, a launch-time guest
 memory base, a temp-file backing for guest RAM, the `UIApplicationMain` entry through SDL, in-bundle

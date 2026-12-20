@@ -1529,7 +1529,8 @@ def patch_session_tuning(repo: pathlib.Path, report: list[str]) -> None:
     lobby = repo / "runtime/src/netplay/netplay_lobby.cpp"
     text = _read(lobby)
     if ("constexpr uint8_t kVersion = 3;  // 3: LAN stability packets" not in text
-            and "constexpr uint8_t kVersion = 4;" not in text):
+            and "constexpr uint8_t kVersion = 4;" not in text
+            and "constexpr uint8_t kVersion = 5;" not in text):
         text = _replace_once(
             text,
             "constexpr uint8_t kVersion = 2;  // 2: Exit Course in uncleared courses (hle/pause_exit.cpp)",

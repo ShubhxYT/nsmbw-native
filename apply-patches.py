@@ -26,6 +26,9 @@ upstream sources, not a preference:
  11. Ping readout   show the session's round trip and input delay on screen.
  12. LAN stability  reliable start acknowledgement, adaptive input delay, clean leave/end handling,
                     desync diagnostics and save-transfer progress for desktop LAN play.
+ 13. Host-authoritative state replication
+                    optional host-authoritative LAN mode (F10 > LAN settings): host streams compressed
+                    MEM1/MEM2 keyframe + page deltas and authoritative input frames to mirror clients.
 """
 import hashlib
 import pathlib
@@ -36,6 +39,7 @@ import zlib
 
 from lan_patches import patch_lan_stability
 from crash_patches import patch_world_map_crash
+from host_authority import apply as apply_host_authority
 
 
 def read(path: pathlib.Path) -> str:
@@ -1468,6 +1472,7 @@ def main() -> None:
     patch_ping_hud(repo, report)
     patch_lan_stability(repo, report)
     patch_world_map_crash(repo, report)
+    apply_host_authority(repo, report)
     if disc is not None:
         patch_variant_hash(repo, disc, report)
     for line in report:
