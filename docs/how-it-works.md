@@ -44,7 +44,7 @@ Windows. Upstream calls it WiiCompiled; the output binary keeps that name.
 | Tutorial art | The shake and tilt tutorial bubbles show keyed controller frames (`macos/controller-shake/`, `macos/controller-tilt/`) for controller prompts and keyed keyboard-key frames (`macos/keyboard-shake/`, `macos/keyboard-tilt/`) for keyboard prompts instead of the Wii Remote pictures; Aurora's texture-override table grows from 8 to 32 slots to hold them. |
 | Title logo | The title-screen logo is replaced with `macos/title-logo.png` on macOS and `ios/title-logo.png` on iOS. |
 | Boot screens | The two boot information screens auto-advance to the title. |
-| Keyboard player | The built-in keyboard takes the first free player slot as a normal Wii Remote, and prompts follow player 1's device only. |
+| Keyboard player | The built-in keyboard takes the first free player slot as a normal Wii Remote, and prompts follow player 1's device only. While its own slot has no active player (single-player beside a P1 controller), it also drives Player 1 so keyboard input still works. |
 | Keyboard defaults | W/A/S/D move, Space jump, Left/Right Arrows or Q/E tilt, Left Shift run, Left Alt or F shake. |
 | Button labels | PlayStation / Xbox / Nintendo naming, selected in F10, saved as `[controller] button_layout`. |
 | LAN beta label | Rooms can fail to start; the player is told before joining one. |

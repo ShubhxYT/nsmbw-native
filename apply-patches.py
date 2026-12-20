@@ -18,8 +18,9 @@ upstream sources, not a preference:
   5. Title logo     replace the in-game title-screen logo (macos/title-logo.png, or
                     ios/title-logo.png on iOS).
   6. Boot screens   auto-advance the two boot information screens to the title.
-  7. Keyboard       give the built-in keyboard its own player slot and player-1-only prompts, with
-                    W/A/S/D move, Space jump, arrows+Q/E tilt, LShift run, LAlt/F shake.
+  7. Keyboard       give the built-in keyboard its own player slot (falling back to Player 1 while
+                    that slot is empty) and player-1-only prompts, with W/A/S/D move, Space jump,
+                    arrows+Q/E tilt, LShift run, LAlt/F shake.
   8. Button labels  PlayStation / Xbox / Nintendo naming, picked in F10 > Controls, persisted as
                     [controller] button_layout.
   9. LAN beta label  rooms can fail to start, so the player is told before joining one.
@@ -1395,6 +1396,124 @@ bool KeyboardIsPlayerOne() {
     report.append("keyboard is its own player slot; prompts follow player 1's device")
 
 
+def patch_keyboard_fallback_to_player_one(repo: pathlib.Path, report: list[str]) -> None:
+    """Keep keyboard input working beside a P1 controller.
+
+    The built-in keyboard normally takes the first free remote slot (P2 with one controller). In a
+    single-player game that slot has no active player, so every key press was dropped and the game
+    looked deaf to the keyboard. When the keyboard's slot has no player yet, drive Player 1 with it
+    as well; its own slot still receives input in the menus and once that player joins, so a second
+    player can still join with Space and the keyboard remains a separate player in multiplayer.
+    """
+    header = repo / "runtime/include/virtual_remote.h"
+    text = read(header)
+    decl = """// The player slot (0-3) the built-in keyboard remote drives, or -1 when it is not in use.
+int KeyboardPort() noexcept;"""
+    decl_new = """// The player slot (0-3) the built-in keyboard remote drives, or -1 when it is not in use.
+int KeyboardPort() noexcept;
+// True while the built-in keyboard drives Player 1: with no controller, or when its own slot has no
+// active player yet (so the keyboard still works beside a Player 1 controller).
+bool KeyboardDrivesPlayerOne() noexcept;"""
+    if "KeyboardDrivesPlayerOne" in text:
+        changed_header = False
+    else:
+        text = _replace_once(text, decl, decl_new, "virtual_remote.h keyboard fallback declaration")
+        write(header, text)
+        changed_header = True
+
+    source = repo / "runtime/src/virtual_remote.cpp"
+    text = read(source)
+    if "KeyboardDrivesPlayerOne" in text:
+        report.append("keyboard fallback to player one already patched")
+        return
+
+    if changed_header:
+        report.append("keyboard fallback declaration added")
+
+    text = _replace_once(text, """#include "keybinds.h"
+#include "netplay/game_menus.h\"""", """#include "keybinds.h"
+#include "memory.h"
+#include "netplay/game_menus.h\"""", "virtual_remote memory include")
+    text = _replace_once(text, """// NSMBW_SMART_SPIN_LOG: what Space Smart Spin QoL made of each press.
+void SmartSpinLog(const char* what) {""", """// daPyMng_c::m_playerID[player] (see netplay/game_menus.cpp PlayerInSpinnableAir): non-zero while
+// that local player exists in the game. Used to let the keyboard drive Player 1 when the keyboard's
+// own player slot is still empty (single-player with a P1 controller), while keeping it a separate
+// player once its slot is actually in the game.
+bool PlayerJoined(uint32_t port) {
+    constexpr uint32_t kPlayerIds = 0x80354E10u;
+    uint32_t id = 0;
+    return port < PAD_MAX_CONTROLLERS && Memory::TryRead32(kPlayerIds + 4u * port, id) && id != 0;
+}
+
+bool KeyboardFallbackToPlayerOne() {
+    const int keyboardPort = g_keyboardPort.load(std::memory_order_relaxed);
+    return keyboardPort > 0 && !PlayerJoined(static_cast<uint32_t>(keyboardPort));
+}
+
+// The keyboard may feed its own remote slot while that player is active, and in the game-setup/
+// world-map menus where a second player joins (Space = 2 at character select / add remote). In a
+// single-player course its empty P2 slot stays quiet, so its A button cannot accidentally join P2.
+bool KeyboardOwnSlotAllowed(uint32_t port) {
+    if (port == 0 || PlayerJoined(port)) {
+        return true;
+    }
+    const uint16_t scene = GameMenus::CurrentScene();
+    return scene == 0x00A || scene == 0x003;
+}
+
+// NSMBW_SMART_SPIN_LOG: what Space Smart Spin QoL made of each press.
+void SmartSpinLog(const char* what) {""", "virtual_remote player-joined helpers")
+    text = _replace_once(text, """    if (keyboardHere) {
+        const Intent keyboard = KeyboardIntent(chan);
+        if (chan == 0) {
+            // Only player 1's keyboard changes the prompts; player 2's keyboard stays silent.
+            const uint32_t activity = keyboard.buttons | (keyboard.shake ? 0x10000u : 0u) |
+                                      (keyboard.tilt > 0.0f ? 0x20000u : keyboard.tilt < 0.0f ? 0x40000u : 0u);
+            PromptStyle::NoteKeyboard(activity);
+        }
+        merge(keyboard);
+    }""", """    const bool keyboardOnPlayerOne = chan == 0 && (keyboardPort == 0 || KeyboardFallbackToPlayerOne());
+    if ((keyboardHere && KeyboardOwnSlotAllowed(chan)) || keyboardOnPlayerOne) {
+        const Intent keyboard = KeyboardIntent(keyboardOnPlayerOne ? 0u : chan);
+        if (chan == 0) {
+            // Only player 1's keyboard changes the prompts; player 2's keyboard stays silent.
+            const uint32_t activity = keyboard.buttons | (keyboard.shake ? 0x10000u : 0u) |
+                                      (keyboard.tilt > 0.0f ? 0x20000u : keyboard.tilt < 0.0f ? 0x40000u : 0u);
+            PromptStyle::NoteKeyboard(activity);
+        }
+        merge(keyboard);
+    }""", "virtual_remote keyboard fallback routing")
+    text = _replace_once(text, """int KeyboardPort() noexcept {
+    return g_keyboardPort.load(std::memory_order_relaxed);
+}""", """int KeyboardPort() noexcept {
+    return g_keyboardPort.load(std::memory_order_relaxed);
+}
+
+bool KeyboardDrivesPlayerOne() noexcept {
+    const int keyboardPort = g_keyboardPort.load(std::memory_order_relaxed);
+    return keyboardPort == 0 || (keyboardPort > 0 && !PlayerJoined(static_cast<uint32_t>(keyboardPort)));
+}""", "KeyboardDrivesPlayerOne definition")
+    write(source, text)
+
+    prompt = repo / "runtime/src/prompt_style.cpp"
+    text = read(prompt)
+    text = _replace_once(text, """bool KeyboardIsPlayerOne() {
+    if (VirtualRemote::KeyboardPort() == 0) {
+        return true;
+    }
+    uint32_t count = 0;
+    return PADGetKeyButtonBindings(0, &count) != nullptr;
+}""", """bool KeyboardIsPlayerOne() {
+    if (VirtualRemote::KeyboardDrivesPlayerOne()) {
+        return true;
+    }
+    uint32_t count = 0;
+    return PADGetKeyButtonBindings(0, &count) != nullptr;
+}""", "prompt_style keyboard fallback player one")
+    write(prompt, text)
+    report.append("keyboard input falls back to player one when its own slot is empty")
+
+
 def patch_netplay_latency(repo: pathlib.Path, report: list[str]) -> None:
     """Size the lockstep input buffer from the link, and stop the catch-up burst.
 
@@ -1662,6 +1781,7 @@ def main() -> None:
     patch_keyboard_tutorial_art(repo, report)
     patch_skip_boot_screens(repo, report)
     patch_keyboard_player_routing(repo, report)
+    patch_keyboard_fallback_to_player_one(repo, report)
     patch_keyboard_defaults(repo, report)
     patch_labels(repo, report)
     patch_label_config(repo, report)

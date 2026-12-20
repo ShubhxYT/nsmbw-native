@@ -164,7 +164,9 @@ applies them idempotently and reports each one, so reruns are safe:
    link is actually doing. See [troubleshooting.md](docs/troubleshooting.md#remote-play-hitches-then-skips-ahead).
 7. **Keyboard is its own player.** The built-in keyboard takes the first player slot no gamepad or
    Wii Remote occupies (player 2 beside one controller, player 1 with none), joining as a normal
-   second Wii Remote on Space, and button prompts follow player 1's device only.
+   second Wii Remote on Space, and button prompts follow player 1's device only. While that extra slot
+   has no player in the game (single-player beside a Player 1 controller), the keyboard also drives
+   Player 1 so it still works instead of going dead.
 8. **Keyboard defaults.** W/A/S/D move, Space jumps, Left/Right Arrows or Q/E tilt, Left Shift
    runs and Left Alt or F shakes. Bindings can still be changed in F10.
 9. **Boot tutorial auto-skip.** The two boot information screens advance straight to the title.
