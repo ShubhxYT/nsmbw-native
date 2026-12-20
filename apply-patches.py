@@ -20,7 +20,7 @@ upstream sources, not a preference:
   6. Boot screens   auto-advance the two boot information screens to the title.
   7. Keyboard       give the built-in keyboard its own player slot (falling back to Player 1 while
                     that slot is empty) and player-1-only prompts, with W/A/S/D move, Space jump,
-                    arrows+Q/E tilt, LShift run, LAlt/F shake.
+                    Z A, arrows+Q/E tilt, LShift run, LAlt/F shake.
   8. Button labels  PlayStation / Xbox / Nintendo naming, picked in F10 > Controls, persisted as
                     [controller] button_layout.
   9. LAN beta label  rooms can fail to start, so the player is told before joining one.
@@ -995,6 +995,141 @@ def patch_keyboard_tutorial_art(repo: pathlib.Path, report: list[str]) -> None:
     report.append("keyboard tutorial art replaces the shake/tilt pictures when keyboard prompts show")
 
 
+def patch_keyboard_shake_slowdown(repo: pathlib.Path, report: list[str]) -> None:
+    """Slow the keyboard ALT/F shake tutorial: drive all remote layers from one shared, calmly bouncing
+    pose instead of the game's fast texture-pattern swap."""
+    key_caps = repo / "runtime/src/key_caps.cpp"
+    text = read(key_caps)
+    if "Slow the keyboard shake tutorial" in text:
+        report.append("keyboard shake slow animation already patched")
+        return
+    if "keyboard_shake_frames.hpp" not in text:
+        sys.exit("keyboard shake slowdown needs the keyboard tutorial art patch first")
+
+    text = _replace_once(
+        text,
+        "// A fukidashi tutorial texture replaced with the controller-shake art (not a font cell).",
+        """// Slow the keyboard shake tutorial: the game's texture-pattern swap runs through the five poses
+// almost every frame, so keyboard prompts drive every remote layer from one shared pose instead.
+constexpr std::array<const uint8_t*, 5> kKeyboardShakeFrames = {
+    KeyboardShake::kBottom, KeyboardShake::kLower, KeyboardShake::kMiddle,
+    KeyboardShake::kUpper, KeyboardShake::kTop,
+};
+
+// A fukidashi tutorial texture replaced with the controller-shake art (not a font cell).""",
+        "key_caps keyboard shake frames",
+    )
+    text = _replace_once(
+        text,
+        """    const uint8_t* keyboardRgba = nullptr;
+    uint32_t rgbaWidth = 0, rgbaHeight = 0;
+};""",
+        """    const uint8_t* keyboardRgba = nullptr;
+    uint32_t rgbaWidth = 0, rgbaHeight = 0;
+    bool keyboardAnimated = false;
+};""",
+        "key_caps keyboard shake animated flag",
+    )
+    text = _replace_once(
+        text,
+        "    int tutorialShown = -1;",
+        """    int tutorialShown = -1;
+    int keyboardShakePose = -1;
+    std::chrono::steady_clock::time_point keyboardShakeStart{};""",
+        "key_caps keyboard shake pose state",
+    )
+    text = _replace_once(
+        text,
+        """    static constexpr std::array<const uint8_t*, 5> kKeyboardFrames = {
+        KeyboardShake::kBottom, KeyboardShake::kLower, KeyboardShake::kMiddle,
+        KeyboardShake::kUpper, KeyboardShake::kTop,
+    };
+""",
+        "",
+        "key_caps keyboard shake local frames",
+    )
+    old_shake_call = "        add(kRemote[i], kFrames[i], kKeyboardFrames[i]);"
+    if text.count(old_shake_call) != 2:
+        sys.exit(f"expected shake and tilt keyboard upload loops, found {text.count(old_shake_call)}")
+    text = text.replace(old_shake_call, "        add(kRemote[i], kFrames[i], kKeyboardShakeFrames[i]);", 1)
+    text = _replace_once(
+        text,
+        "        texture.keyboardRgba = keyboardRgba;\n        texture.rgbaWidth = ControllerShake::kWidth;",
+        "        texture.keyboardRgba = keyboardRgba;\n        texture.keyboardAnimated = keyboardRgba != kBlank.data();\n"
+        "        texture.rgbaWidth = ControllerShake::kWidth;",
+        "key_caps keyboard shake remote flag",
+    )
+    text = _replace_once(
+        text,
+        "void Update() {",
+        """// Keyboard shake tutorial timing in milliseconds: bottom pose 03, hold, rise to top 07, hold at the
+// top, fall back to 03. It repeats from the bottom pose again.
+int KeyboardShakePose(std::chrono::steady_clock::time_point start) {
+    static constexpr int kPoses[] = {0, 1, 2, 3, 4, 3, 2, 1};
+    static constexpr int kHoldMs[] = {240, 150, 150, 150, 360, 150, 150, 150};
+    static constexpr int kTotalMs = 1500;
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count() %
+              kTotalMs;
+    if (ms < 0) {
+        ms += kTotalMs;
+    }
+    for (size_t i = 0; i < std::size(kPoses); ++i) {
+        if (ms < kHoldMs[i]) {
+            return kPoses[i];
+        }
+        ms -= kHoldMs[i];
+    }
+    return kPoses[0];
+}
+
+void Update() {""",
+        "key_caps keyboard shake timing",
+    )
+    text = _replace_once(
+        text,
+        """    const int tutorialStyle = style == PromptStyle::Style::Controller ? 1 : style == PromptStyle::Style::Keyboard ? 2 : 0;
+""",
+        """    const int tutorialStyle = style == PromptStyle::Style::Controller ? 1 : style == PromptStyle::Style::Keyboard ? 2 : 0;
+    if (tutorialStyle == 2) {
+        if (tutorialStyle != g_state.tutorialShown) {
+            g_state.keyboardShakeStart = std::chrono::steady_clock::now();
+            g_state.keyboardShakePose = -1;
+        }
+        const int pose = KeyboardShakePose(g_state.keyboardShakeStart);
+        if (pose != g_state.keyboardShakePose) {
+            g_state.keyboardShakePose = pose;
+            const uint8_t* rgba = kKeyboardShakeFrames[pose];
+            for (const ShakeTexture& texture : g_state.shakeTextures) {
+                if (!texture.keyboardAnimated) {
+                    continue;
+                }
+                AuroraSetTextureOverride(texture.slot, texture.source.data(), static_cast<uint32_t>(texture.source.size()),
+                                         texture.width, texture.height, texture.format, rgba, texture.rgbaWidth,
+                                         texture.rgbaHeight);
+            }
+        }
+    }
+""",
+        "key_caps keyboard shake pose tick",
+    )
+    text = _replace_once(
+        text,
+        """    for (const ShakeTexture& texture : g_state.shakeTextures) {
+        const uint8_t* rgba = tutorialStyle == 1 ? texture.rgba : tutorialStyle == 2 ? texture.keyboardRgba : nullptr;
+""",
+        """    for (const ShakeTexture& texture : g_state.shakeTextures) {
+        const uint8_t* rgba = tutorialStyle == 1 ? texture.rgba
+                             : tutorialStyle == 2
+                                   ? (texture.keyboardAnimated ? kKeyboardShakeFrames[std::max(0, g_state.keyboardShakePose)]
+                                                               : texture.keyboardRgba)
+                                   : nullptr;
+""",
+        "key_caps keyboard shake pose upload",
+    )
+    write(key_caps, text)
+    report.append("keyboard ALT/F shake animation slowed with a shared bouncing pose")
+
+
 def patch_title_logo(repo: pathlib.Path, report: list[str]) -> None:
     """Replace the in-game title-screen logo with the platform's New Super Mario Bros. logo."""
     root = pathlib.Path(__file__).resolve().parent
@@ -1112,7 +1247,7 @@ void LoadOnce() {"""
 
 
 def patch_keyboard_defaults(repo: pathlib.Path, report: list[str]) -> None:
-    """Use the requested keyboard layout: W/A/S/D move, Space jump, arrows+Q/E tilt, LShift run, LAlt/F shake."""
+    """Use the requested keyboard layout: W/A/S/D move, Space jump, Z A, arrows+Q/E tilt, LShift run, LAlt/F shake."""
     path = repo / "runtime/src/keybinds.cpp"
     text = read(path)
     old = """        {"up", "Up", {SDL_SCANCODE_UP}},
@@ -1135,7 +1270,7 @@ def patch_keyboard_defaults(repo: pathlib.Path, report: list[str]) -> None:
         {"shake", "Shake (Spin)", {SDL_SCANCODE_LALT}},
         {"tilt_left", "Tilt Left", {SDL_SCANCODE_LEFT}},
         {"tilt_right", "Tilt Right", {SDL_SCANCODE_RIGHT}},"""
-    new = """        {"up", "Up", {SDL_SCANCODE_W}},
+    new_b = """        {"up", "Up", {SDL_SCANCODE_W}},
         {"down", "Down", {SDL_SCANCODE_S}},
         {"left", "Left", {SDL_SCANCODE_A}},
         {"right", "Right", {SDL_SCANCODE_D}},
@@ -1145,15 +1280,18 @@ def patch_keyboard_defaults(repo: pathlib.Path, report: list[str]) -> None:
         {"shake", "Shake (Spin)", {SDL_SCANCODE_LALT, SDL_SCANCODE_F}},
         {"tilt_left", "Tilt Left", {SDL_SCANCODE_LEFT, SDL_SCANCODE_Q}},
         {"tilt_right", "Tilt Right", {SDL_SCANCODE_RIGHT, SDL_SCANCODE_E}},"""
+    new = new_b.replace('{"a", "A", {SDL_SCANCODE_B}},', '{"a", "A", {SDL_SCANCODE_Z}},')
     if new in text:
         report.append("custom keyboard defaults already applied")
         return
-    if previous in text:
+    if new_b in text:
+        text = _replace_once(text, new_b, new, "keyboard defaults")
+    elif previous in text:
         text = _replace_once(text, previous, new, "keyboard defaults")
     else:
         text = _replace_once(text, old, new, "keyboard defaults")
     write(path, text)
-    report.append("keyboard defaults: W/A/S/D move, Space jump, arrows+Q/E tilt, LShift run, LAlt/F shake")
+    report.append("keyboard defaults: W/A/S/D move, Space jump, Z A, arrows+Q/E tilt, LShift run, LAlt/F shake")
 
 
 def patch_skip_boot_screens(repo: pathlib.Path, report: list[str]) -> None:
@@ -1779,6 +1917,7 @@ def main() -> None:
     patch_controller_tilt(repo, report)
     patch_title_logo(repo, report)
     patch_keyboard_tutorial_art(repo, report)
+    patch_keyboard_shake_slowdown(repo, report)
     patch_skip_boot_screens(repo, report)
     patch_keyboard_player_routing(repo, report)
     patch_keyboard_fallback_to_player_one(repo, report)

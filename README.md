@@ -167,13 +167,14 @@ applies them idempotently and reports each one, so reruns are safe:
    second Wii Remote on Space, and button prompts follow player 1's device only. While that extra slot
    has no player in the game (single-player beside a Player 1 controller), the keyboard also drives
    Player 1 so it still works instead of going dead.
-8. **Keyboard defaults.** W/A/S/D move, Space jumps, Left/Right Arrows or Q/E tilt, Left Shift
-   runs and Left Alt or F shakes. Bindings can still be changed in F10.
+8. **Keyboard defaults.** W/A/S/D move, Space jumps, Z is the A button, Left/Right Arrows or Q/E
+   tilt, Left Shift runs and Left Alt or F shakes. Bindings can still be changed in F10.
 9. **Boot tutorial auto-skip.** The two boot information screens advance straight to the title.
 10. **Controller and keyboard tutorial art.** The shake and tilt tutorial speech bubbles show keyed
     controller frames from `macos/controller-shake/` and `macos/controller-tilt/` for controller
     prompts, and keyed keyboard-key frames from `macos/keyboard-shake/` and `macos/keyboard-tilt/`
-    for keyboard prompts, instead of Wii Remote art.
+    for keyboard prompts, instead of Wii Remote art. The keyboard ALT/F cap uses the game's
+    key-prompt look and bounces at a calmer pace.
 11. **Title-screen logo.** The title screen uses `macos/title-logo.png` on macOS and
     `ios/title-logo.png` on iOS.
 12. **Desktop LAN stability.** Room starts wait for an explicit acknowledgement and retransmit it,
