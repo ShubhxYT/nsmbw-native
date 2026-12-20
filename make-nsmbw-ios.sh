@@ -106,7 +106,11 @@ else
     ok "translated"
 fi
 
-# ---------------------------------------------------------------- 3. the iOS patch
+# ---------------------------------------------------------------- 3. port fixes + iOS patch
+step "Applying this port's fixes (idempotent)"
+python3 "$HERE/apply-patches.py" "$REPO" || die "could not apply the port's fixes"
+ok "shared port fixes applied (title logo uses ios/title-logo.png on iOS)"
+
 step "Applying the iOS port"
 if grep -q "MKW_PLATFORM_IOS" "$REPO/runtime/CMakeLists.txt" 2>/dev/null; then
     ok "already applied"

@@ -27,6 +27,13 @@ That is the whole build: it clones the upstream sources, applies this repository
 patch, extracts the disc, translates, configures for arm64 iOS, compiles, and writes
 `~/wii-port/nsmbw-ios-build/New Super Mario Bros. Wii v1.ipa`.
 
+The iOS IPA uses the repository's iOS assets: the app icon is generated from `ios/IOS-icon.png` into
+`ios/icon-set/`, and the in-game title logo is `ios/title-logo.png` (processed from
+`ios/boot-screen-ios.png`). The shared Mac customizations apply to iOS too: the shake/tilt tutorial
+art, boot-screen auto-skip, keyboard-as-a-separate-player routing and the W/A/S/D + Space + Q/E/Alt/F
+keyboard defaults. A hardware keyboard on iPad/iPhone takes the first player slot not occupied by a
+controller.
+
 | Option | Meaning |
 |---|---|
 | `--disc-dir DIR` | reuse an already extracted disc (`sys/` + `files/`) |

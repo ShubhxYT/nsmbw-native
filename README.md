@@ -67,7 +67,9 @@ unchanged compiles, so a second build takes minutes instead of ~20–30.
 
 You get `~/wii-port/nsmbw-ios-build/New Super Mario Bros. Wii v1.ipa` — unsigned, for LiveContainer
 or SideStore. It runs the same translation stage the desktop scripts use, then configures the same
-sources for arm64 iOS, builds, and packs the IPA with its game data and icon.
+sources for arm64 iOS, builds, and packs the IPA with its game data and icon. The iOS home-screen icon
+is built from `ios/IOS-icon.png`, and the in-game title logo from `ios/title-logo.png` (processed from
+`ios/boot-screen-ios.png`). A hardware keyboard works as a separate player beside a controller.
 
 Needs Xcode with an iOS SDK, CMake and Ninja. Reruns are resumable; `--no-translate` reuses sources
 that are already translated, and `--configure-only` stops after CMake when something looks wrong.
@@ -164,7 +166,8 @@ applies them idempotently and reports each one, so reruns are safe:
 9. **Boot tutorial auto-skip.** The two boot information screens advance straight to the title.
 10. **Controller tutorial art.** The shake and tilt tutorial speech bubbles show keyed controller
     frames from `macos/controller-shake/` and `macos/controller-tilt/` instead of Wii Remote art.
-11. **Title-screen logo.** The title screen uses `macos/title-logo.png`.
+11. **Title-screen logo.** The title screen uses `macos/title-logo.png` on macOS and
+    `ios/title-logo.png` on iOS.
 
 The iOS build adds `patches/ios-port.patch` on top: an iOS platform branch, a launch-time guest
 memory base, a temp-file backing for guest RAM, the `UIApplicationMain` entry through SDL, in-bundle
