@@ -16,8 +16,13 @@ Active target: AnimeStartSetup__9LytBase_cFib (0x800C92F0)
 Scene: WORLD_MAP, immediately after autosave: course left (exit mode 2)
 ```
 
-The fix in `crash_patches.py` removes that override, restoring the game's original cleared-course /
-cannon-course gating for Exit Course. Pause-menu Settings and every other port patch are unchanged.
+The fix in `crash_patches.py` restores the game's original cleared-course / cannon-course gating
+for Exit Course. Pause-menu Settings and every other port patch are unchanged. The port still
+registers a pass-through native at `0x800B4DE0` that forwards to the translated
+`dGameCom::isNowCourseClear`: the generated base indirect-dispatch table for this translation omits
+that address, so without a native winner startup validation aborts with
+`Generated indirect dispatch profile 'base' omits translated winner 0x800b4de0`.
+
 The LAN lobby/session protocol versions were bumped to 4 because deterministic sessions must use
 the same fallback behavior on every peer. Platforms with the old build need to rebuild/update.
 
